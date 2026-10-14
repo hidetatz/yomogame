@@ -60,10 +60,10 @@
           "hatch_smoothing_level": 0,
           "hatch_smoothing_value": 0.1,
           "hatch_thickness": 1.0,
-          "min_clearance": 0.5,
+          "min_clearance": 0.2,
           "min_island_area": 10.0,
           "min_thickness": 0.25,
-          "pad_connection": 1,
+          "pad_connection": 3,
           "remove_islands": 0,
           "thermal_relief_gap": 0.5,
           "thermal_relief_spoke_width": 0.5
@@ -149,7 +149,7 @@
         "max_error": 0.005,
         "min_clearance": 0.1778,
         "min_connection": 0.0,
-        "min_copper_edge_clearance": 0.1016,
+        "min_copper_edge_clearance": 0.3,
         "min_groove_width": 0.0,
         "min_hole_clearance": 0.25,
         "min_hole_to_hole": 0.25,
@@ -213,7 +213,9 @@
       "track_widths": [
         0.0,
         0.1,
-        0.5
+        0.25,
+        0.5,
+        0.8
       ],
       "tuning_pattern_settings": {
         "diff_pair_defaults": {
@@ -580,7 +582,7 @@
     "annotate_start_num": 0,
     "annotation": {
       "method": 0,
-      "sort_order": 0
+      "sort_order": 1
     },
     "bom_export_filename": "${PROJECTNAME}.csv",
     "bom_fmt_presets": [],
@@ -706,7 +708,7 @@
         "uuid": "70653324-797f-4f12-b574-ba7213afa451"
       }
     ],
-    "used_designators": "J_TFT1,C1-27,C30-35,J_CHG_BN1,J_CHG_BP1,SW_LEFT1,J_CHGIN_P1,JP1,Q1-3,SW_A1,TFT1,SW_BOOT1,J_AMP1,J_AMP_N1-2,SW_START1,SW_UP1,SW_B1,RESET1,J_AMPO1,FB1-2,J_CHG_OUTN2,U1-8,J_SD1,SD1,J_CHGIN_N1,R1-12,R14-15,R19,R23-25,SW_RESET1,Power1,SW_VOLUP1,SW_VOLDOWN1,J1-8,D1,J_BAT1-2,J_CHG1,BOOT1,SW_PWR1-2,SW_DOWN1,SW_SELECT1,SW1-11,J_CHGIN1,J_CHG_OUTP1,J_USB1,#PWR1-75,#PWR77-78,#PWR85-92,J_AMP_P1-2,J_SPK1,SW_RIGHT1,#FLG1-6",
+    "used_designators": "J_USB1,J_CHG_OUTP1,J_CHGIN1,#PWR1-75,#PWR77-78,#PWR85-92,J_AMP_P1-2,J_CHG_BN1,C1-35,J_CHG_BP1,SW_BOOT1,Q1-3,JP1,SW_A1,J_CHG_OUTN2,U1-8,J_SD1,SW_SELECT1,SW_DOWN1,SW1-11,FB1-2,Power1,SW_RESET1,J_TFT1,J_BAT1-2,D1,J_CHG1,J_AMP1,SW_START1,J_AMP_N1-2,J_AMPO1,RESET1,SW_UP1,SW_B1,#FLG1-6,SW_RIGHT1,J_SPK1,SW_PWR1-2,BOOT1,TFT1,L1,SD1,J_CHGIN_N1,R1-26,J_CHGIN_P1,SW_LEFT1,SW_VOLUP1,SW_VOLDOWN1,J1-8",
     "variants": []
   },
   "sheets": [
