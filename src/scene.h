@@ -6,6 +6,8 @@
 #include <input.h>
 #include <volume_overlay.h>
 
+#include "power.h"
+
 namespace yomogame {
 
 struct Context {
@@ -13,6 +15,7 @@ struct Context {
   audio::Audio& audio;
   input::Buttons& buttons;
   volui::VolumeOverlay& overlay;   // shell-owned; most scenes ignore it
+  power::Power& power;             // polled by the shell; scenes only read status()
 };
 
 class Scene {

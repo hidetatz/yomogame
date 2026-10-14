@@ -242,8 +242,8 @@ U5 (LMV321): 5番=+3V3、2番=GND、C19 0.1µF
   `TFT_BACKLIGHT_ON=HIGH`で済む。起動中・電源OFFは消灯
 - 明るさを上げたい場合はR20を3.6kに(約57mA、定格の約7割)
 - R23/R24/C20はゲート(容量性負荷)駆動の安定化(LMV321データシートFigure 2と同じ構成)
-- U5はJSCJ LMV321(ピン配置はKiCad`Amplifier_Operational:LMV321`と一致、動作温度0〜70°C)。オフセット最大±5mVで
-  電流誤差は最大±5%。TLV9001のSOT-23-5版(DBV)はピン配置が異なるので代替にしないこと
+- U5はTI LMV321IDBVR(ピン配置はKiCad`Amplifier_Operational:LMV321`と一致)。オフセット最大±7mVで
+  電流誤差は最大±7%。**LMV321AIDBVR(Aあり、Uなし)とTLV9001のSOT-23-5版はOUTが1番ピンで配置が異なる**ので代替にしないこと
 - **故障モード**: R22/R24のはんだ不良などで帰還が切れるとQ1全開になり80mAを大きく超える。**組み立て後、最初に
   LED電流を測る**
 
@@ -343,14 +343,24 @@ U5 (LMV321): 5番=+3V3、2番=GND、C19 0.1µF
 - 主な選定: FB1=BLM21PG221SN1D、L1=DFE322520FD-2R2M、U5=LMV321IDBVR(ピン配置が回路図と一致。
   LMV321A**IDBVR**はOUTが1番ピンで不一致)、C22=100µF 16V 6.3×5.4
 
-**ファーム**
-- [ ] BQ25895初期化(1.1節のレジスタ)、残量をI2C(REG0E)から取得、低電圧でシップモード
-- [ ] **ピン定義の更新**(7章の表): LCD(`platformio.ini`のTFT_*)、SD(`hw_config.h`)、I2S・音量ボタン(`main.cpp`)、I2C(SDA=3, SCL=9)
-- [ ] SD_CD(GPIO1)を`INPUT_PULLUP`
-- [ ] 320×240対応(回転なし、各シーンのレイアウト定数)
+**ファーム**(2026-10-14 実装済み・ビルド確認済み、実機未確認)
+- V1/V2を1つのコードで扱う。PlatformIOの環境で切り替え: `esp32-s3-devkitc-1`(V1、既定)/ `v2`。
+  V2への書き込みは `pio run -e v2 -t upload` と `pio run -e v2 -t uploadfs`(`-e`を省くとV1用が書き込まれる)
+- ピン・画面サイズは `src/board.h`、LCDピンは `platformio.ini` の各環境、SDは `src/nes/hw_config.h`(board.hを参照)
+- BQ25895は `src/power.h`: 起動時と3秒ごとにREG07/02/04/00を確認し、違えば書き直す(電池交換や入力検出で
+  初期値に戻っても復帰する)。残量はREG0E(毎回ワンショット変換)、充電状態はREG0B。メニューの電池表示は充電中に黄色。
+  USB未接続で3.3V未満が3回(約9秒)続いたら「LOW BATTERY」を表示してシップモード(USBを挿すと復帰)
+- 画面: `setRotation(1)`(FPCが右=回転1の想定)。NESは256×240を等倍で中央、GBは1.5倍(240×216)で中央、
+  テトリスは240×240のレイアウトを中央に表示(左右40pxは黒)
+- SD_CD(GPIO1)は`INPUT_PULLUP`で読み、マウント失敗時に「NO SD CARD」と「SD MOUNT FAILED」を出し分けるだけに使う
+- [ ] (任意)テトリスの320×240専用レイアウト
 - [ ] (任意)バックライト調光をledcのPWMで
 
 **実機確認**
+- [ ] 画面の向き(逆さなら`src/main.cpp`の`setRotation(1)`を3に)、色(反転していれば`TFT_INVERSION_OFF`、
+      赤青が逆なら`TFT_RGB_ORDER=TFT_BGR`をv2環境に追加)
+- [ ] シリアルログ`[power] REG14=...(BQ25895)`、USB挿抜でREG0Bのログが変わること
+- [ ] SDカードの抜き差しで「NO SD CARD」が正しく出るか(SD_CDの極性)
 - [ ] 電池を挿す前にJST-PHケーブルの極性をテスターで確認(J_BAT1は2番ピンが+)
 - [ ] 最初は電池なし・USBのみで3.3Vと充電LEDを確認
 - [ ] FPCの折り返し長(先端がコネクタ奥まで届くか、たわみすぎないか)

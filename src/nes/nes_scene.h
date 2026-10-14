@@ -48,13 +48,13 @@ class NesScene : public Scene {
       ctx.screen.setTextDatum(MC_DATUM);
 
       if (!mount_sd()) {
-        ctx.screen.drawString("SD MOUNT FAILED", 120, 120, 1);
+        ctx.screen.drawString(sd_mount_error(), SCREEN_W / 2, SCREEN_H / 2, 1);
         state_ = State::DEAD;
         return;
       }
       scan_roms();
       if (rom_count_ == 0) {
-        ctx.screen.drawString("NO .nes ON SD", 120, 120, 1);
+        ctx.screen.drawString("NO .nes ON SD", SCREEN_W / 2, SCREEN_H / 2, 1);
         state_ = State::DEAD;
         return;
       }
@@ -102,15 +102,17 @@ class NesScene : public Scene {
 
     static constexpr int kMaxRoms = 24;
 
-    // NES output is the full, uncropped 256x240 frame (see osd.cpp); scale it
-    // down to fit the 240-wide panel width-first, aspect-correct, letterboxed
+    // NES output is the full, uncropped 256x240 frame (see osd.cpp). If the
+    // panel fits it (V2's 320x240), show it 1:1 centred; otherwise (V1's
+    // 240x240) scale it down width-first, aspect-correct, letterboxed
     // top/bottom (240 * 240/256 = 225 tall).
     static constexpr int NESW = 256;
     static constexpr int NESH = 240;
-    static constexpr int OUTW = 240;
-    static constexpr int OUTH = OUTW * NESH / NESW;   // 225
-    static constexpr int OFFX = (240 - OUTW) / 2;     // 0
-    static constexpr int OFFY = (240 - OUTH) / 2;     // 7
+    static constexpr bool kFits = SCREEN_W >= NESW && SCREEN_H >= NESH;
+    static constexpr int OUTW = kFits ? NESW : SCREEN_W;
+    static constexpr int OUTH = kFits ? NESH : OUTW * NESH / NESW;
+    static constexpr int OFFX = (SCREEN_W - OUTW) / 2;   // V1: 0,  V2: 32
+    static constexpr int OFFY = (SCREEN_H - OUTH) / 2;   // V1: 7,  V2: 0
 
     State state_{State::DEAD};
     TFT_eSPI* screen_{nullptr};
@@ -180,7 +182,7 @@ class NesScene : public Scene {
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(TC_DATUM);
       s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("SELECT ROM", 120, 10, 2);
+      s.drawString("SELECT ROM", SCREEN_W / 2, 10, 2);
 
       s.setTextDatum(ML_DATUM);   // middle-left: vertically centers each row's text in its bar
       int top = selected_ < 6 ? 0 : selected_ - 5;
@@ -189,13 +191,13 @@ class NesScene : public Scene {
         int idx = top + i;
         int y = 45 + i * 28;   // vertical center of this row
         bool sel = idx == selected_;
-        s.fillRect(6, y - bar_h / 2, 228, bar_h, sel ? TFT_MAROON : TFT_BLACK);
+        s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_MAROON : TFT_BLACK);
         s.setTextColor(TFT_WHITE, sel ? TFT_MAROON : TFT_BLACK);
         s.drawString(roms_[idx], 12, y, 1);
       }
       s.setTextDatum(TC_DATUM);
       s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("A: play   B: back", 120, 210, 2);
+      s.drawString("A: play   B: back", SCREEN_W / 2, 210, 2);
     }
 
     /* ---- RUN ---- */
@@ -207,7 +209,7 @@ class NesScene : public Scene {
       audio_ring_ = xStreamBufferCreate(8192, 1);   // ~185ms slack @22050
       ctx.audio.set_source(&NesScene::audio_fill, this);
 
-      pusher_.begin(*screen_, overlay_, NESW, NESH, OUTW, OUTH, OFFX, OFFY);   // core-0 display task, scaled to fit width
+      pusher_.begin(*screen_, overlay_, NESW, NESH, OUTW, OUTH, OFFX, OFFY);   // core-0 display task
       state_ = State::RUN;
 
       // priority 2 so the emulator preempts the shell/volume tasks; it yields

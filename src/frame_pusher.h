@@ -60,7 +60,7 @@ class FramePusher {
     }
 
   private:
-    static constexpr int kMaxDstW = 240;
+    static constexpr int kMaxDstW = 320;
 
     TFT_eSPI* screen_{nullptr};
     volui::VolumeOverlay* overlay_{nullptr};

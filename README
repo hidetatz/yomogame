@@ -26,7 +26,8 @@ as a whole is distributed under GPL‑3.0‑or‑later.
 
 The first‑party parts of this project (lib/audio, lib/input,
 lib/volume_overlay, src/tetris/, src/scene.h, src/frame_pusher.h,
-src/yomogame.h, src/main.cpp, src/gb/gb_scene.h, src/gb/gb_core.c) are
+src/yomogame.h, src/main.cpp, src/board.h, src/power.h, src/gb/gb_scene.h,
+src/gb/gb_core.c) are
 written by the yomogame author. They are released here under the GPL as part of
 the combined work.
 

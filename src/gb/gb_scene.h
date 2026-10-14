@@ -53,13 +53,13 @@ class GbScene : public Scene {
       ctx.screen.setTextDatum(MC_DATUM);
 
       if (!SD.begin(SD_CS, sd_spi_bus(), 10000000)) {
-        ctx.screen.drawString("SD MOUNT FAILED", 120, 120, 1);
+        ctx.screen.drawString(sd_mount_error(), SCREEN_W / 2, SCREEN_H / 2, 1);
         state_ = State::DEAD;
         return;
       }
       scan_roms();
       if (rom_count_ == 0) {
-        ctx.screen.drawString("NO .gb ON SD", 120, 120, 1);
+        ctx.screen.drawString("NO .gb ON SD", SCREEN_W / 2, SCREEN_H / 2, 1);
         state_ = State::DEAD;
         return;
       }
@@ -86,8 +86,8 @@ class GbScene : public Scene {
     static constexpr int GBH = LCD_HEIGHT;             // 144
     static constexpr int OUTW = GBW * 3 / 2;           // 240 (1.5x, aspect-correct)
     static constexpr int OUTH = GBH * 3 / 2;           // 216
-    static constexpr int OFFX = (240 - OUTW) / 2;      // 0
-    static constexpr int OFFY = (240 - OUTH) / 2;      // 12
+    static constexpr int OFFX = (SCREEN_W - OUTW) / 2; // V1: 0,  V2: 40
+    static constexpr int OFFY = (SCREEN_H - OUTH) / 2; // 12
     static constexpr int kMaxRoms = 24;
     static constexpr int kMono = AUDIO_SAMPLES;        // per-frame mono samples
     static constexpr int kStereo = AUDIO_SAMPLES_TOTAL;
@@ -197,7 +197,7 @@ class GbScene : public Scene {
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(TC_DATUM);
       s.setTextColor(TFT_PURPLE, TFT_BLACK);
-      s.drawString("SELECT ROM", 120, 10, 2);
+      s.drawString("SELECT ROM", SCREEN_W / 2, 10, 2);
       s.setTextDatum(ML_DATUM);   // middle-left: vertically centers each row's text in its bar
       int top = selected_ < 6 ? 0 : selected_ - 5;
       const int bar_h = 18;
@@ -205,13 +205,13 @@ class GbScene : public Scene {
         int idx = top + i;
         int y = 45 + i * 28;   // vertical center of this row
         bool sel = idx == selected_;
-        s.fillRect(6, y - bar_h / 2, 228, bar_h, sel ? TFT_LIGHTGREY : TFT_BLACK);
+        s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_LIGHTGREY : TFT_BLACK);
         s.setTextColor(sel ? TFT_BLACK : TFT_LIGHTGREY, sel ? TFT_LIGHTGREY : TFT_BLACK);
         s.drawString(roms_[idx], 12, y, 1);
       }
       s.setTextDatum(TC_DATUM);
       s.setTextColor(TFT_PURPLE, TFT_BLACK);
-      s.drawString("A: play   B: back", 120, 210, 2);
+      s.drawString("A: play   B: back", SCREEN_W / 2, 210, 2);
     }
 
     /* ---- Peanut-GB callbacks (priv == this) ----
@@ -348,7 +348,7 @@ class GbScene : public Scene {
       ctx.screen.fillScreen(TFT_BLACK);
       ctx.screen.setTextDatum(MC_DATUM);
       ctx.screen.setTextColor(TFT_WHITE, TFT_BLACK);
-      ctx.screen.drawString(msg, 120, 120, 1);
+      ctx.screen.drawString(msg, SCREEN_W / 2, SCREEN_H / 2, 1);
       state_ = State::DEAD;
     }
 

@@ -13,6 +13,7 @@
 #include <input.h>
 #include <audio.h>
 
+#include "../board.h"
 #include "../scene.h"
 
 #include "tetris_common.h"
@@ -61,6 +62,10 @@ class Play {
 class TetrisScene : public Scene {
   public:
     void enter(Context& ctx) override {
+      // The layout (disp_param_240x240) is 240x240; on a wider panel (V2's
+      // 320x240) draw it centred, with the sides left black. The viewport
+      // offsets and clips every draw, sprites included.
+      ctx.screen.setViewport((SCREEN_W - kLayoutW) / 2, (SCREEN_H - kLayoutH) / 2, kLayoutW, kLayoutH);
       sound_ = new Sound(ctx.audio);
       sound_->begin();
       enter_menu(ctx);
@@ -80,10 +85,13 @@ class TetrisScene : public Scene {
       delete play_; play_ = nullptr;
       ctx.audio.set_source(nullptr, nullptr);
       delete sound_; sound_ = nullptr;
+      ctx.screen.resetViewport();
     }
 
   private:
     enum class State { MENU, COUNTDOWN, PLAYING, RESULT };
+
+    static constexpr int kLayoutW = 240, kLayoutH = 240;
 
     State state_{State::MENU};
     DisplayParameters dp_ = disp_param_240x240;

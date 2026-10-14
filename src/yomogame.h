@@ -13,6 +13,8 @@
 #include <volume_overlay.h>
 #include <yomogi.h>
 
+#include "board.h"
+#include "power.h"
 #include "scene.h"
 #include "tetris/tetris.h"
 #include "nes/nes_scene.h"
@@ -20,54 +22,36 @@
 
 namespace yomogame {
 
-// VBAT_SENSE is a 100k/100k divider off VSYS_SW (hardware/circuit-design.md
-// sec 1.3), read on this ADC1-capable pin. Must match main.cpp's pinVbatSense.
-const int pinVbatSense = 8;
-
 // Battery percentage readout shown in the corner of the game-select screen.
-// Redraws into its own sprite so the periodic re-read doesn't flicker the
-// rest of the menu.
+// Redraws into its own sprite so the periodic refresh doesn't flicker the
+// rest of the menu. The value comes from Context::power, which the shell
+// polls; this only redraws when it changes (or the menu just redrew).
 class BatteryIndicator {
   public:
-    void tick(TFT_eSPI& s, bool force = false) {
-      if (!adc_ready_) {
-        analogReadResolution(12);
-        analogSetPinAttenuation(pinVbatSense, ADC_11db);
-        adc_ready_ = true;
-      }
-
-      unsigned long now = millis();
-      bool due = !sprite_ || now - last_read_ >= 3000;
-      if (due) { last_read_ = now; last_pct_ = sample_percent(); }
-      else if (!force) return; // cached value hasn't changed; menu didn't just redraw over us
+    void tick(TFT_eSPI& s, const power::Status& st, bool force = false) {
+      if (!st.valid) return;
+      bool changed = st.percent != last_pct_ || st.charging != last_charging_;
+      if (!changed && !force && sprite_) return;
+      last_pct_ = st.percent;
+      last_charging_ = st.charging;
 
       if (!sprite_) {
         sprite_ = new TFT_eSprite(&s);
         sprite_->createSprite(kWidth, kHeight);
       }
-      draw(last_pct_);
+      draw(st.percent, st.charging);
       sprite_->pushSprite(kX, kY);
     }
 
   private:
     static constexpr int kWidth = 56, kHeight = 14;
-    static constexpr int kX = 240 - kWidth - 4, kY = 4; // top-right corner
-    static constexpr int kSamples = 16; // oversample to smooth out ADC noise
+    static constexpr int kX = SCREEN_W - kWidth - 4, kY = 4; // top-right corner
 
     TFT_eSprite* sprite_{nullptr};
-    bool adc_ready_{false};
-    unsigned long last_read_{0};
-    int last_pct_{0};
+    int last_pct_{-1};
+    bool last_charging_{false};
 
-    int sample_percent() {
-      long sum = 0;
-      for (int i = 0; i < kSamples; i++) sum += analogRead(pinVbatSense);
-      float raw_avg = sum / (float)kSamples;
-      float v_bat = (raw_avg / 4095.0f * 3.3f) * 2.0f; // undo the 100k/100k divider
-      return (int)constrain((v_bat - 3.3f) / (4.2f - 3.3f) * 100.0f, 0.0f, 100.0f);
-    }
-
-    void draw(int pct) {
+    void draw(int pct, bool charging) {
       sprite_->fillSprite(TFT_BLACK);
 
       const int body_w = 20, body_h = 10, body_x = 0, body_y = (kHeight - body_h) / 2;
@@ -75,13 +59,13 @@ class BatteryIndicator {
       sprite_->fillRect(body_x + body_w, body_y + 3, 2, body_h - 6, TFT_WHITE); // terminal nub
 
       int fill_w = (body_w - 4) * pct / 100;
-      uint16_t fill_color = pct <= 20 ? TFT_RED : TFT_GREEN;
+      uint16_t fill_color = charging ? TFT_YELLOW : pct <= 20 ? TFT_RED : TFT_GREEN;
       if (fill_w > 0) sprite_->fillRect(body_x + 2, body_y + 2, fill_w, body_h - 4, fill_color);
 
       char buf[6];
       snprintf(buf, sizeof(buf), "%d%%", pct);
       sprite_->setTextDatum(ML_DATUM);
-      sprite_->setTextColor(TFT_WHITE, TFT_BLACK);
+      sprite_->setTextColor(charging ? TFT_YELLOW : TFT_WHITE, TFT_BLACK);
       sprite_->drawString(buf, body_x + body_w + 6, kHeight / 2, 1);
     }
 };
@@ -96,7 +80,7 @@ class SelectScene : public Scene {
     Scene* tick(Context& ctx) override {
       bool just_redrew = dirty_;
       if (dirty_) { draw(ctx); dirty_ = false; }
-      battery_.tick(ctx.screen, just_redrew);
+      battery_.tick(ctx.screen, ctx.power.status(), just_redrew);
 
       input::ButtonState b = ctx.buttons.get();
       Scene* next = this;
@@ -130,20 +114,20 @@ class SelectScene : public Scene {
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(MC_DATUM);
       s.setTextColor(light_brown, TFT_BLACK);
-      s.drawString("SELECT GAME", 120, 30, 2);
+      s.drawString("SELECT GAME", SCREEN_W / 2, 30, 2);
 
-      const int w = 150, h = 38, x = (240 - w) / 2;
+      const int w = 150, h = 38, x = (SCREEN_W - w) / 2;
       for (int i = 0; i < kCount; i++) {
         int y = 62 + i * 48;
         bool sel = i == selected_;
         s.drawRect(x, y, w, h, TFT_WHITE);
         s.fillRect(x + 1, y + 1, w - 2, h - 2, sel ? dark_brown : TFT_BLACK);
         s.setTextColor(TFT_WHITE, sel ? dark_brown : TFT_BLACK);
-        s.drawString(kNames[i], 120, y + h / 2, 2);
+        s.drawString(kNames[i], SCREEN_W / 2, y + h / 2, 2);
       }
 
       s.setTextColor(light_brown, TFT_BLACK);
-      s.drawString("UP/DOWN + A", 120, 215, 1);
+      s.drawString("UP/DOWN + A", SCREEN_W / 2, 215, 1);
     }
 };
 
@@ -161,7 +145,7 @@ class BootScene : public Scene {
       TFT_eSPI& s = ctx.screen;
       s.fillScreen(TFT_BLACK);
 
-      const int logo_x = (240 - YOMOGI_240X240_WIDTH) / 2;
+      const int logo_x = (SCREEN_W - YOMOGI_240X240_WIDTH) / 2;
       const int logo_y = 70;
       s.setSwapBytes(true);   // matches tetris_rendering.h's use of the same image data
       s.pushImage(logo_x, logo_y, YOMOGI_240X240_WIDTH, YOMOGI_240X240_HEIGHT,
@@ -170,7 +154,7 @@ class BootScene : public Scene {
       uint16_t light_brown = s.color565(200, 140, 90);
       s.setTextDatum(MC_DATUM);
       s.setTextColor(light_brown, TFT_BLACK);
-      s.drawString("YomoGame", 120, logo_y + YOMOGI_240X240_HEIGHT + 35, 4);
+      s.drawString("YomoGame", SCREEN_W / 2, logo_y + YOMOGI_240X240_HEIGHT + 35, 4);
 
       play_chime(ctx);
     }
@@ -237,9 +221,11 @@ class MainLoop {
   public:
     MainLoop(TFT_eSPI& screen, audio::Audio& audio, input::Buttons& buttons) :
       overlay_(audio, 50, 10, 5, 230),
-      ctx_{screen, audio, buttons, overlay_} {}
+      ctx_{screen, audio, buttons, overlay_, power_} {}
 
     void run() {
+      power_.begin();
+      power_.poll();
       ctx_.audio.begin(); // I2S bring-up on core 0
       while (!ctx_.audio.initialized()) delay(5);
 
@@ -247,9 +233,16 @@ class MainLoop {
       cur->enter(ctx_);
 
       TickType_t last = xTaskGetTickCount();
+      unsigned long last_poll = millis();
       for (;;) {
         Scene* next = cur->tick(ctx_);
         if (!cur->owns_overlay()) overlay_.tick(ctx_.screen, TFT_BLACK);
+
+        if (millis() - last_poll >= kPowerPollMs) {
+          last_poll = millis();
+          power_.poll();
+          if (power_.low_battery_shutdown_due()) shutdown_low_battery();
+        }
 
         if (next != cur) {
           cur->exit(ctx_);
@@ -265,8 +258,31 @@ class MainLoop {
     }
 
   private:
+    static constexpr unsigned long kPowerPollMs = 3000;
+
+    power::Power power_;
     volui::VolumeOverlay overlay_;
     Context ctx_;
+
+    // The battery is nearly flat and USB isn't in: cut it off (ship mode)
+    // before the pack's own protection does at 2.5-3.0V. Emulator tasks may
+    // still be drawing, so the message is best-effort. Plugging in USB powers
+    // the device back up.
+    void shutdown_low_battery() {
+      Serial.printf("[power] low battery (%dmV), shutting down\n", power_.status().battery_mv);
+      TFT_eSPI& s = ctx_.screen;
+      s.resetViewport();
+      s.fillScreen(TFT_BLACK);
+      s.setTextDatum(MC_DATUM);
+      s.setTextColor(TFT_RED, TFT_BLACK);
+      s.drawString("LOW BATTERY", SCREEN_W / 2, SCREEN_H / 2 - 12, 4);
+      s.setTextColor(TFT_WHITE, TFT_BLACK);
+      s.drawString("Connect USB to charge", SCREEN_W / 2, SCREEN_H / 2 + 20, 2);
+      delay(3000);
+      power_.enter_ship_mode();
+      // Only reached if ship mode isn't available (V1) or the write failed.
+      for (;;) delay(1000);
+    }
 };
 
 } // namespace yomogame

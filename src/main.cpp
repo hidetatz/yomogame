@@ -6,32 +6,12 @@
 #include <audio.h>
 #include <input.h>
 
+#include "board.h"
 #include "yomogame.h"
 
-// Pin assignments, sourced from the yomogame custom PCB schematic
-// (hardware/kicad/yomogame/yomogame.kicad_sch). GPIO0 (BOOT), EN, USB_D-/D+
-// (native USB) and GPIO35-37 (octal PSRAM) are wired on the board but are not
-// application GPIOs, so they don't appear below.
-
-const int btnA = 16;
-const int btnB = 15;
-const int btnStart = 18;
-const int btnSelect = 17;
-const int btnRight = 7;
-const int btnUp = 6;
-const int btnDown = 5;
-const int btnLeft = 4;
-const int btnVolUp = 21;
-const int btnVolDown = 47;
-
-const int pinI2SBCLK = 46;
-const int pinI2SLRC = 9;
-const int pinI2SDIN = 3;
-
-// LCD (TFT_eSPI) and SD pins are set via platformio.ini build_flags and
-// src/nes/hw_config.h respectively, both cross-checked against the same
-// schematic. Battery voltage (VBAT_SENSE, GPIO8) is read directly in
-// yomogame.h's BatteryIndicator, next to the UI that displays it.
+// Pins and panel size are per board (board.h, selected by the PlatformIO
+// environment). LCD pins are in platformio.ini build_flags, SD pins are
+// used by src/nes/hw_config.h, and battery/charger access is in power.h.
 
 void setup() {
   // serial setting
@@ -42,10 +22,14 @@ void setup() {
   static TFT_eSPI screen;
   screen.init();
   digitalWrite(TFT_BL, LOW); // hide stale GRAM contents until cleared below
+  // Landscape. On V2 the 240x320 portrait panel is mounted with its FPC edge
+  // to the right (seen from the front), which is rotation 1; if the picture
+  // comes out upside down on real hardware, use 3.
   screen.setRotation(1);
   screen.fillScreen(TFT_BLACK);
   digitalWrite(TFT_BL, HIGH);
 
+  using namespace board;
   static input::Buttons buttons(btnA, btnB, btnStart, btnSelect, btnRight, btnUp, btnDown, btnLeft);
   static input::VolumeButtons volume_buttons(btnVolUp, btnVolDown);
   static audio::Audio audio(pinI2SBCLK, pinI2SLRC, pinI2SDIN, volume_buttons);

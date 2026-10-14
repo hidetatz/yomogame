@@ -25,9 +25,9 @@ extern "C" {
 #define NES_SCREEN_WIDTH 256
 #define NES_SCREEN_HEIGHT 240
 
-// Full, uncropped NES frame; FramePusher (see nes_scene.h) scales this down
-// to fit the 240-wide panel, letterboxed top/bottom, instead of this file
-// centre-cropping the sides off.
+// Full, uncropped NES frame; FramePusher (see nes_scene.h) shows it 1:1 or
+// scales it down to fit the panel, instead of this file centre-cropping the
+// sides off.
 #define OUT_WIDTH  NES_SCREEN_WIDTH
 #define OUT_HEIGHT NES_SCREEN_HEIGHT
 #define CROP_X ((NES_SCREEN_WIDTH - OUT_WIDTH) / 2)
@@ -605,8 +605,8 @@ extern "C" void IRAM_ATTR osd_blit(bitmap_t *bmp) {
     return;
   }
 
-  // Centre-crop the 256-wide NES frame to the 240-wide panel. Pre-swapped
-  // (big-endian) RGB565 so nes_blit_frame() can DMA it with no swap step.
+  // Copy the NES frame (CROP_X is 0: no crop). Pre-swapped (big-endian)
+  // RGB565 so nes_blit_frame() can DMA it with no swap step.
   for (int y = 0; y < NES_SCREEN_HEIGHT; y++) {
     uint8_t *src = bmp->line[y] + CROP_X;
     uint16_t *dst = &frame_buffer[y * OUT_WIDTH];
