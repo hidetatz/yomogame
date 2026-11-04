@@ -23,6 +23,7 @@
 
 extern "C" {
 #define PEANUT_GB_HEADER_ONLY 1
+#include "gb_config.h"
 #include "peanut_gb.h"
 #include "minigb_apu.h"
 void gb_bind_apu(struct minigb_apu_ctx* apu);
@@ -34,12 +35,10 @@ namespace gb {
 class GbScene;
 static GbScene* g_active_gb = nullptr;
 
-// Pick a .gb ROM from SD, then run Peanut-GB on a core-1 task. DMG only.
-// GBC-enhanced carts (CGB=0x80) fall back to their own DMG-compatible mode
-// and run fine in the fixed DMG-green palette below; CGB-only carts
-// (CGB=0xC0) are rejected outright, since they rely on hardware this core
-// doesn't emulate and would otherwise hang or glitch instead of failing
-// cleanly.
+// Pick a .gb/.gbc ROM from SD, then run Peanut-GB on a core-1 task.
+// Carts with the CGB flag set (0x80 GBC-enhanced, 0xC0 GBC-only) run in
+// Game Boy Color mode with their own palettes; plain DMG carts run in the
+// fixed DMG-green palette below.
 class GbScene : public Scene {
   public:
     void enter(Context& ctx) override {
@@ -123,7 +122,19 @@ class GbScene : public Scene {
     volatile uint32_t sram_write_bytes_{0};   // writes in the current RAM-enabled window
     volatile uint8_t  sram_banks_touched_{0}; // bitmask of cart_ram_bank written this window
     bool prev_en_ram_{false};
-    uint32_t saved_hash_{0};
+    uint32_t saved_hash_{0};   // owned by the save writer task once running
+
+    // SD writes run on a separate low-priority task (save_task_loop) so a
+    // save never stalls emulation: the emulator only snapshots cart RAM into
+    // save_buf_ and notifies it. A save requested while one is in flight is
+    // remembered and taken (with the then-current RAM) once it finishes, so
+    // games that save several times in a row cost one or two writes.
+    uint8_t* save_buf_{nullptr};
+    TaskHandle_t save_task_{nullptr};
+    volatile bool save_busy_{false};
+    bool save_pending_{false};
+    const char* save_why_{""};
+    const char* save_pending_why_{""};
 
     // A real in-game save writes a large burst (a good fraction of the cart's
     // SRAM, and/or to a bank other than 0) and then disables cart RAM. Smaller
@@ -246,7 +257,15 @@ class GbScene : public Scene {
     static void cb_line(struct gb_s* g, const uint8_t* px, const uint_fast8_t line) __attribute__((optimize("O2"))) {
       GbScene* self = static_cast<GbScene*>(g->direct.priv);
       uint16_t* dst = self->pusher_.back() + (int)line * GBW;
-      for (int x = 0; x < GBW; x++) dst[x] = self->pal_[px[x] & 3];
+      if (g->cgb.cgbMode) {
+        // CGB: px[] indexes the 64-entry palette RAM (BG 0x00-0x1F, OBJ
+        // 0x20-0x3F), already stored as big-endian RGB565 (gb_config.h).
+        // Read at draw time since games rewrite palettes mid-frame.
+        const uint16_t* fix = g->cgb.fixPalette;
+        for (int x = 0; x < GBW; x++) dst[x] = fix[px[x] & 0x3F];
+      } else {
+        for (int x = 0; x < GBW; x++) dst[x] = self->pal_[px[x] & 3];
+      }
     }
 
     /* ---- audio source (runs on the core-0 audio task) ---- */
@@ -273,6 +292,12 @@ class GbScene : public Scene {
       char path[64];
       snprintf(path, sizeof(path), "/gb/%s", roms_[selected_]);
 
+      // gb_s must be in internal RAM (see gb_ above) and is ~50KB with GBC
+      // support (32KB WRAM + 16KB VRAM), so claim it before the ROM, which
+      // would otherwise take the internal RAM first and can live in PSRAM.
+      gb_ = (struct gb_s*)heap_caps_malloc(sizeof(struct gb_s), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (!gb_) { fail(ctx, "GB ALLOC FAILED"); return; }
+
       File f = SD.open(path, FILE_READ);
       if (!f) { fail(ctx, "ROM OPEN FAILED"); return; }
       rom_size_ = f.size();
@@ -290,14 +315,10 @@ class GbScene : public Scene {
         uint8_t cgb = rom_[0x143];   // 0x80 = CGB-enhanced, 0xC0 = CGB-only
         Serial.printf("[gb] '%s'  CGB=%02x (%s)  MBC=%02x  size=%u\n",
                       title, cgb,
-                      cgb == 0xC0 ? "GBC-ONLY - not supported" :
-                      cgb == 0x80 ? "GBC game, DMG mode"       : "DMG",
+                      cgb == 0xC0 ? "GBC only" :
+                      cgb == 0x80 ? "GBC enhanced" : "DMG",
                       rom_[0x147], (unsigned)rom_size_);
-        if (cgb == 0xC0) { fail(ctx, "GBC-ONLY ROM - DMG ONLY"); return; }
       }
-
-      gb_ = (struct gb_s*)heap_caps_malloc(sizeof(struct gb_s), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      if (!gb_) { fail(ctx, "GB ALLOC FAILED"); return; }
 
       enum gb_init_error_e e = gb_init(gb_, &cb_rom, &cb_ram_r, &cb_ram_w, &cb_err, this);
       if (e != GB_INIT_NO_ERROR) {
@@ -305,6 +326,10 @@ class GbScene : public Scene {
         fail(ctx, e == GB_INIT_CARTRIDGE_UNSUPPORTED ? "UNSUPPORTED CART" : "GB INIT FAILED");
         return;
       }
+      // Let the core index the ROM directly (no callback per opcode fetch).
+      // Only when the image covers every bank the header declares, since the
+      // core masks bank numbers by that count, not by the file size.
+      if (rom_size_ >= (uint32_t)(gb_->num_rom_banks_mask + 1) * 0x4000) gb_->direct.rom = rom_;
 
       save_size_ = gb_get_save_size(gb_);
       cart_ram_ = (uint8_t*)heap_caps_malloc(save_size_ ? save_size_ : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -341,6 +366,14 @@ class GbScene : public Scene {
       screen_->fillScreen(TFT_BLACK);   // wipe the ROM picker
       pusher_.begin(*screen_, overlay_, GBW, GBH, OUTW, OUTH, OFFX, OFFY);
       state_ = State::RUN;
+      // Background save writer on core 0 at low priority (below the panel
+      // push). Without its buffer, saves fall back to writing inline.
+      if (save_size_) {
+        save_buf_ = (uint8_t*)heap_caps_malloc(save_size_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (save_buf_ &&
+            xTaskCreatePinnedToCore(&save_trampoline, "gbsave", 6144, this, 1, &save_task_, 0) != pdPASS)
+          save_task_ = nullptr;
+      }
       xTaskCreatePinnedToCore(&trampoline, "gb", 20480, this, 2, &emu_task_, 1);
     }
 
@@ -373,9 +406,15 @@ class GbScene : public Scene {
     // when the game finishes a real save: it disables cart RAM after a large
     // write burst (several KB, or any bank past 0). Bank-0-only scratch bursts
     // are ignored. A 2-minute fallback covers games that never toggle the
-    // enable bit. The SD write shares the TFT SPI bus (brief display stutter).
+    // enable bit. The SD card is on its own SPI bus (HSPI), so the background
+    // write does not contend with the display.
     void poll_save() {
       if (!save_size_) return;
+
+      if (save_pending_ && !save_busy_) {        // a save queued behind the last write
+        save_pending_ = false;
+        commit_save(save_pending_why_);
+      }
 
       const bool en = gb_->enable_cart_ram;
       if (en && !prev_en_ram_) {                 // RAM-enabled window opened
@@ -392,18 +431,47 @@ class GbScene : public Scene {
         commit_save("fallback");
     }
 
+    // Emulator task: snapshot cart RAM and hand it to the writer task.
     void commit_save(const char* why) {
       sram_dirty_ = false;
-      uint32_t h = hash(cart_ram_, save_size_);
+      if (!save_task_) { write_save(cart_ram_, why); return; }   // no writer: write inline
+      if (save_busy_) { save_pending_ = true; save_pending_why_ = why; return; }
+      memcpy(save_buf_, cart_ram_, save_size_);
+      save_why_ = why;
+      save_busy_ = true;
+      xTaskNotifyGive(save_task_);
+    }
+
+    static void save_trampoline(void* p) { static_cast<GbScene*>(p)->save_task_loop(); }
+
+    void save_task_loop() {
+      for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        write_save(save_buf_, save_why_);
+        save_busy_ = false;
+      }
+    }
+
+    // Writes one snapshot to <rom>.sav unless it matches what is on disk.
+    // Overwrites the existing file in place ("r+") rather than deleting and
+    // recreating it, which avoids the FAT directory/cluster updates.
+    void write_save(const uint8_t* data, const char* why) {
+      uint32_t h = hash(data, save_size_);
       if (h == saved_hash_) return;                    // nothing new on disk
 
-      SD.remove(sav_path_);                            // rewrite from scratch
-      File f = SD.open(sav_path_, FILE_WRITE);
+      uint32_t t0 = millis();
+      File f = SD.open(sav_path_, "r+");
+      if (!f) f = SD.open(sav_path_, FILE_WRITE);      // first save: create it
       if (!f) { Serial.printf("[gb] save open failed: %s\n", sav_path_); return; }
-      size_t w = f.write(cart_ram_, save_size_);
+      f.seek(0);
+      size_t w = f.write(data, save_size_);
       f.close();
-      if (w == save_size_) { saved_hash_ = h; Serial.printf("[gb] saved %s (%s)\n", sav_path_, why); }
-      else Serial.printf("[gb] save short write %u/%u\n", (unsigned)w, (unsigned)save_size_);
+      if (w == save_size_) {
+        saved_hash_ = h;
+        Serial.printf("[gb] saved %s (%s, %lu ms)\n", sav_path_, why, (unsigned long)(millis() - t0));
+      } else {
+        Serial.printf("[gb] save short write %u/%u\n", (unsigned)w, (unsigned)save_size_);
+      }
     }
 
     static void trampoline(void* p) { static_cast<GbScene*>(p)->emu_loop(); }
@@ -428,8 +496,27 @@ class GbScene : public Scene {
         if (b.DOWN)   jp &= ~JOYPAD_DOWN;
         gb_->direct.joypad = jp;
 
+        // Auto frame skip. The audio ring's fill level says whether we keep
+        // up: the blocking send below keeps it near full while emulation is
+        // faster than real time, and it drains when we fall behind (e.g. CGB
+        // double-speed games, which need twice the CPU emulation per frame).
+        // When it runs low, skip rendering every other frame; resume full
+        // rendering once it has refilled (hysteresis avoids flapping).
+        size_t queued = xStreamBufferBytesAvailable(audio_ring_);
+        if (!gb_->direct.frame_skip && queued < kSkipOnBytes) gb_->direct.frame_skip = true;
+        else if (gb_->direct.frame_skip && queued > kSkipOffBytes) gb_->direct.frame_skip = false;
+        // Lines 0-143 of this frame render iff frame_skip_count is set now
+        // (Peanut-GB only flips it at VBLANK, which ends gb_run_frame).
+        const bool drawn = !gb_->direct.frame_skip || gb_->display.frame_skip_count;
+
+        uint32_t t0 = micros();
         gb_run_frame(gb_);
-        pusher_.present();
+        uint32_t emu_us = micros() - t0;
+        perf_emu_us_ += emu_us;
+        // A skipped frame left the back buffer untouched: don't flip to the
+        // older front buffer (that would show a stale frame / judder).
+        if (drawn) pusher_.present(); else { perf_skipped_++; perf_skip_us_ += emu_us; }
+        log_perf();
 
         minigb_apu_audio_callback(&apu_, apu_stereo_);
         for (int i = 0; i < kMono; i++)
@@ -445,6 +532,36 @@ class GbScene : public Scene {
         if ((++yield_ctr_ & 7) == 0) vTaskDelay(1);
       }
     }
+    // Audio ring thresholds for auto frame skip, in bytes (one GB frame of
+    // mono audio is kMono * 2 = ~740 bytes; the ring holds 8192).
+    static constexpr size_t kSkipOnBytes  = kMono * 2 * 3;   // < ~3 frames buffered
+    static constexpr size_t kSkipOffBytes = kMono * 2 * 8;   // > ~8 frames buffered
+
+    // Serial perf log every ~5 s: emulated fps (60 = full speed), average
+    // gb_run_frame time (budget ~16.7 ms) overall and split into rendered vs
+    // skipped frames (their difference is the cost of rendering a frame),
+    // and how many frames had rendering skipped.
+    uint32_t perf_t0_{0}, perf_frames_{0}, perf_skipped_{0};
+    uint32_t perf_emu_us_{0}, perf_skip_us_{0};
+    void log_perf() {
+      perf_frames_++;
+      uint32_t now = millis();
+      if (perf_t0_ == 0) { perf_t0_ = now; return; }
+      uint32_t dt = now - perf_t0_;
+      if (dt < 5000) return;
+      uint32_t drawn = perf_frames_ - perf_skipped_;
+      Serial.printf("[gb] %.1f fps  emu %lu us/frame (drawn %lu, skipped %lu)  skipped %lu/%lu  %s%s\n",
+                    perf_frames_ * 1000.0f / dt,
+                    (unsigned long)(perf_emu_us_ / perf_frames_),
+                    (unsigned long)(drawn ? (perf_emu_us_ - perf_skip_us_) / drawn : 0),
+                    (unsigned long)(perf_skipped_ ? perf_skip_us_ / perf_skipped_ : 0),
+                    (unsigned long)perf_skipped_, (unsigned long)perf_frames_,
+                    gb_->cgb.cgbMode ? "CGB" : "DMG",
+                    gb_->cgb.doubleSpeed ? " double-speed" : "");
+      perf_t0_ = now;
+      perf_frames_ = perf_skipped_ = perf_emu_us_ = perf_skip_us_ = 0;
+    }
+
     uint32_t yield_ctr_{0};
     input::ButtonState btn_cache_{};
     uint32_t btn_last_ms_{0};

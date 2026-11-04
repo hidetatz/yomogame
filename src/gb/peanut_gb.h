@@ -105,6 +105,83 @@
 # define PEANUT_GB_USE_INTRINSICS 1
 #endif
 
+#ifndef PEANUT_FULL_GBC_SUPPORT
+# define PEANUT_FULL_GBC_SUPPORT 0
+#endif
+
+/* yomogame: treat a "poll memory until an interrupt changes it" busy loop
+ *	.wait:	cp (hl)
+ *		jr nz/z, .wait
+ * as HALT, when HL points to WRAM/HRAM and interrupts are enabled. Only the
+ * CPU can write there (OAM DMA/HDMA only target OAM/VRAM), so the loop can
+ * only exit after an interrupt handler runs; jumping straight to the next
+ * event saves emulating thousands of loop iterations per frame (games that
+ * wait for VBlank this way instead of with HALT spend most of their time
+ * here). The interrupt returns to the loop start, so the condition is
+ * re-checked exactly as on hardware; only the sub-iteration timing of when
+ * the interrupt is taken differs. */
+/* yomogame: attribute for the emulation hot path (CPU step, memory access,
+ * line renderer). A front-end can use it to place them in fast memory,
+ * e.g. IRAM on ESP32 where flash code runs through a small cache. */
+#ifndef PGB_HOT
+# define PGB_HOT
+#endif
+
+#ifndef PEANUT_GB_IDLE_LOOP_SKIP
+# define PEANUT_GB_IDLE_LOOP_SKIP 1
+#endif
+
+/* yomogame: event-driven timing. Instead of updating the DIV/TIMA/serial/
+ * LCD state machine after every instruction, instruction cycles are only
+ * accumulated (counter.pending) until the next point where that state can
+ * change in a way the program can observe: a TIMA tick, serial completion,
+ * an LCD mode/line transition, or the end of a frame while the LCD is off.
+ * Everything visible to the game (LY, STAT, TIMA, IF, ...) only changes at
+ * those points, so results are unchanged. The exceptions are synchronised
+ * explicitly: reading DIV (it ticks every 256 cycles but raises nothing),
+ * and writing registers that move those points (SC, DIV, TIMA, TAC, LCDC,
+ * STAT, LYC) or changing CPU speed. */
+#ifndef PEANUT_GB_LAZY_TIMING
+# define PEANUT_GB_LAZY_TIMING 1
+#endif
+
+/* yomogame: part of PEANUT_GB_IDLE_LOOP_SKIP. A "cp (hl) / jr cc, -3" loop
+ * with HL = LY (0xFF44) waits for the LCD to reach a line (raster effects).
+ * LY and anything that could interrupt the loop only change at timing
+ * events, so run the loop's iterations up to the next event in one go: the
+ * loop re-checks LY there, and a pending interrupt is taken before it.
+ * The skip is whole iterations (cp (hl) 8 + jr 12 = 20 cycles) so the loop
+ * exits on the same cycle as when every iteration is emulated. Expects
+ * inst_cycles to hold the taken JR's cycles. */
+#define PGB_LY_LOOP_CYCLES 20
+#if PEANUT_GB_LAZY_TIMING
+# define PGB_SYNC_FOR_SKIP() __gb_sync(gb)
+#else
+# define PGB_SYNC_FOR_SKIP() do {} while(0)
+#endif
+#define PGB_SKIP_TO_NEXT_EVENT() do {					\
+		if(gb->hram_io[IO_LCDC] & LCDC_ENABLE)			\
+		{							\
+			uint_fast16_t skip_;				\
+			PGB_SYNC_FOR_SKIP();				\
+			skip_ = __gb_halt_cycles(gb);			\
+			if(skip_ > inst_cycles)				\
+				inst_cycles += ((skip_ - inst_cycles +	\
+					PGB_LY_LOOP_CYCLES - 1) /	\
+					PGB_LY_LOOP_CYCLES) *		\
+					PGB_LY_LOOP_CYCLES;		\
+		}							\
+	} while(0)
+
+/* yomogame: converts a CGB palette RAM colour (xBBBBBGGGGGRRRRR) to the
+ * value stored in gb->cgb.fixPalette[]. The default swaps red and blue
+ * (RGB555 with red in the top bits); a front-end can override this to
+ * store its native pixel format and skip per-pixel conversion. */
+#ifndef PEANUT_GB_CGB_COLOUR
+# define PEANUT_GB_CGB_COLOUR(c) ((uint16_t)((((c) & 0x7C00) >> 10) | \
+		((c) & 0x03E0) | (((c) & 0x001F) << 10)))
+#endif
+
 /* Only include function prototypes. At least one file must *not* have this
  * defined. */
 // #define PEANUT_GB_HEADER_ONLY
@@ -119,8 +196,13 @@
 #define ANY_INTR	0x1F
 
 /* Memory section sizes for DMG */
+#if PEANUT_FULL_GBC_SUPPORT
+#define WRAM_SIZE	0x8000
+#define VRAM_SIZE	0x4000
+#else
 #define WRAM_SIZE	0x2000
 #define VRAM_SIZE	0x2000
+#endif
 #define HRAM_IO_SIZE	0x0100
 #define OAM_SIZE	0x00A0
 
@@ -151,6 +233,10 @@
 /* Serial clock locked to 8192Hz on DMG.
  * 4194304 / (8192 / 8) = 4096 clock cycles for sending 1 byte. */
 #define SERIAL_CYCLES       4096
+#define SERIAL_CYCLES_1KB   (SERIAL_CYCLES/1ul)
+#define SERIAL_CYCLES_2KB   (SERIAL_CYCLES/2ul)
+#define SERIAL_CYCLES_32KB  (SERIAL_CYCLES/32ul)
+#define SERIAL_CYCLES_64KB  (SERIAL_CYCLES/64ul)
 
 /* Calculating VSYNC. */
 #define DMG_CLOCK_FREQ      4194304.0
@@ -236,6 +322,10 @@
 #define OBJ_FLIP_Y          0x40
 #define OBJ_FLIP_X          0x20
 #define OBJ_PALETTE         0x10
+#if PEANUT_FULL_GBC_SUPPORT
+#define OBJ_BANK            0x08
+#define OBJ_CGB_PALETTE     0x07
+#endif
 
 /* Joypad buttons */
 #define JOYPAD_A            0x01
@@ -494,6 +584,11 @@ struct count_s
 	uint_fast16_t serial_count;	/* Serial Counter */
 	uint_fast32_t rtc_count;	/* RTC Counter */
 	uint_fast32_t lcd_off_count;	/* Cycles LCD has been disabled */
+	/* yomogame: PEANUT_GB_LAZY_TIMING. Cycles executed but not yet
+	 * applied to the counters above, and the number of pending cycles at
+	 * which the next observable timing event occurs. */
+	uint_fast32_t pending;
+	uint_fast32_t next_event;
 };
 
 #if ENABLE_LCD
@@ -701,6 +796,31 @@ struct gb_s
 		bool interlace_count : 1;
 	} display;
 
+#if PEANUT_FULL_GBC_SUPPORT
+	/* Game Boy Color Mode*/
+	struct {
+		uint8_t cgbMode;
+		uint8_t doubleSpeed;
+		uint8_t doubleSpeedPrep;
+		uint8_t wramBank;
+		uint16_t wramBankOffset;
+		uint8_t vramBank;
+		uint16_t vramBankOffset;
+		uint16_t fixPalette[0x40];  //BG then OAM palettes fixed for the screen
+		uint8_t OAMPalette[0x40];
+		uint8_t BGPalette[0x40];
+		uint8_t OAMPaletteID;
+		uint8_t BGPaletteID;
+		uint8_t OAMPaletteInc;
+		uint8_t BGPaletteInc;
+		uint8_t dmaActive;
+		uint8_t dmaMode;
+		uint8_t dmaSize;
+		uint16_t dmaSource;
+		uint16_t dmaDest;
+	} cgb;
+#endif
+
 	/**
 	 * Variables that may be modified directly by the front-end.
 	 * This method seems to be easier and possibly less overhead than
@@ -710,6 +830,12 @@ struct gb_s
 	 */
 	struct
 	{
+		/* yomogame: optional pointer to the whole ROM image. When set
+		 * (after gb_init), ROM reads index it directly instead of going
+		 * through the gb_rom_read callback on every opcode/operand
+		 * fetch. Must cover every bank the cart can select. */
+		const uint8_t *rom;
+
 		/* Set to enable interlacing. Interlacing will start immediately
 		 * (at the next line drawing).
 		 */
@@ -780,7 +906,12 @@ struct gb_s
  * Internal function used to read bytes.
  * addr is host platform endian.
  */
-uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
+static void __gb_process_cycles(struct gb_s *gb, uint_fast16_t inst_cycles);
+#if PEANUT_GB_LAZY_TIMING
+static void __gb_sync(struct gb_s *gb);
+#endif
+
+PGB_HOT uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 {
 	switch(PEANUT_GB_GET_MSN16(addr))
 	{
@@ -796,22 +927,32 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 	case 0x1:
 	case 0x2:
 	case 0x3:
+		if(PGB_LIKELY(gb->direct.rom != NULL))
+			return gb->direct.rom[addr];
 		return gb->gb_rom_read(gb, addr);
 
 	case 0x4:
 	case 0x5:
 	case 0x6:
 	case 0x7:
+	{
+		uint_fast32_t rom_addr;
 		if(gb->mbc == 1 && gb->cart_mode_select)
-			return gb->gb_rom_read(gb,
-					       addr + ((gb->selected_rom_bank & 0x1F) - 1) * ROM_BANK_SIZE);
+			rom_addr = addr + ((gb->selected_rom_bank & 0x1F) - 1) * ROM_BANK_SIZE;
 		else
-			return gb->gb_rom_read(gb, addr + (gb->selected_rom_bank - 1) * ROM_BANK_SIZE);
+			rom_addr = addr + (gb->selected_rom_bank - 1) * ROM_BANK_SIZE;
+		if(PGB_LIKELY(gb->direct.rom != NULL))
+			return gb->direct.rom[rom_addr];
+		return gb->gb_rom_read(gb, rom_addr);
+	}
 
 	case 0x8:
 	case 0x9:
+#if PEANUT_FULL_GBC_SUPPORT
+		return gb->vram[addr - gb->cgb.vramBankOffset];
+#else
 		return gb->vram[addr - VRAM_ADDR];
-
+#endif
 	case 0xA:
 	case 0xB:
 		if(gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
@@ -840,6 +981,10 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 
 	case 0xC:
 	case 0xD:
+#if PEANUT_FULL_GBC_SUPPORT
+	if(gb->cgb.cgbMode && addr >= WRAM_1_ADDR)
+		return gb->wram[addr - gb->cgb.wramBankOffset];
+#endif
 		return gb->wram[addr - WRAM_0_ADDR];
 
 	case 0xE:
@@ -847,7 +992,11 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 
 	case 0xF:
 		if(addr < OAM_ADDR)
+#if PEANUT_FULL_GBC_SUPPORT
+			return gb->wram[(addr - 0x2000) - gb->cgb.wramBankOffset];
+#else
 			return gb->wram[addr - ECHO_ADDR];
+#endif
 
 		if(addr < UNUSED_ADDR)
 			return gb->oam[addr - OAM_ADDR];
@@ -876,9 +1025,59 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 #endif
 		}
 
-		/* HRAM */
-		if(addr >= IO_ADDR)
-			return gb->hram_io[addr - IO_ADDR];
+#if PEANUT_GB_LAZY_TIMING
+		/* DIV ticks between timing events: bring it up to date. */
+		if(addr == 0xFF04)
+			__gb_sync(gb);
+#endif
+
+#if PEANUT_FULL_GBC_SUPPORT
+		/* IO and Interrupts. */
+		switch (addr & 0xFF)
+		{
+		/* Speed Switch*/
+		case 0x4D:
+			return (gb->cgb.doubleSpeed << 7) + gb->cgb.doubleSpeedPrep;
+		/* CGB VRAM Bank*/
+		case 0x4F:
+			return gb->cgb.vramBank | 0xFE;
+		/* CGB DMA*/
+		case 0x51:
+			return (gb->cgb.dmaSource >> 8);
+		case 0x52:
+			return (gb->cgb.dmaSource & 0xF0);
+		case 0x53:
+			return (gb->cgb.dmaDest >> 8);
+		case 0x54:
+			return (gb->cgb.dmaDest & 0xF0);
+		case 0x55:
+			return (gb->cgb.dmaActive << 7) | (gb->cgb.dmaSize - 1);
+		/* IR Register*/
+		case 0x56:
+			return gb->hram_io[0x56];
+		/* CGB BG Palette Index*/
+		case 0x68:
+			return (gb->cgb.BGPaletteID & 0x3F) + (gb->cgb.BGPaletteInc << 7);
+		/* CGB BG Palette*/
+		case 0x69:
+			return gb->cgb.BGPalette[(gb->cgb.BGPaletteID & 0x3F)];
+		/* CGB OAM Palette Index*/
+		case 0x6A:
+			return (gb->cgb.OAMPaletteID & 0x3F) + (gb->cgb.OAMPaletteInc << 7);
+		/* CGB OAM Palette*/
+		case 0x6B:
+			return gb->cgb.OAMPalette[(gb->cgb.OAMPaletteID & 0x3F)];
+		/* CGB WRAM Bank*/
+		case 0x70:
+			return gb->cgb.wramBank;
+		default:
+#endif
+			/* HRAM */
+			if(addr >= IO_ADDR)
+				return gb->hram_io[addr - IO_ADDR];
+#if PEANUT_FULL_GBC_SUPPORT
+		}
+#endif
 	}
 
 
@@ -890,7 +1089,7 @@ uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 /**
  * Internal function used to write bytes.
  */
-void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
+PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 {
 	switch(PEANUT_GB_GET_MSN16(addr))
 	{
@@ -992,7 +1191,11 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 
 	case 0x8:
 	case 0x9:
+#if PEANUT_FULL_GBC_SUPPORT
+		gb->vram[addr - gb->cgb.vramBankOffset] = val;
+#else
 		gb->vram[addr - VRAM_ADDR] = val;
+#endif
 		return;
 
 	case 0xA:
@@ -1040,7 +1243,11 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 		return;
 
 	case 0xD:
+#if PEANUT_FULL_GBC_SUPPORT
+		gb->wram[addr - gb->cgb.wramBankOffset] = val;
+#else
 		gb->wram[addr - WRAM_1_ADDR + WRAM_BANK_SIZE] = val;
+#endif
 		return;
 
 	case 0xE:
@@ -1050,7 +1257,11 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 	case 0xF:
 		if(addr < OAM_ADDR)
 		{
+#if PEANUT_FULL_GBC_SUPPORT
+			gb->wram[(addr - 0x2000) - gb->cgb.wramBankOffset] = val;
+#else
 			gb->wram[addr - ECHO_ADDR] = val;
+#endif
 			return;
 		}
 
@@ -1079,16 +1290,33 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 #endif
 			return;
 		}
-
+#if PEANUT_FULL_GBC_SUPPORT
+		uint16_t fixPaletteTemp;
+#endif
+#if PEANUT_GB_LAZY_TIMING
+		/* Registers whose write changes when the next timing event
+		 * happens: apply pending cycles first, so the write lands at
+		 * the right point in time, and re-plan afterwards. */
+		switch(PEANUT_GB_GET_LSB16(addr))
+		{
+		case 0x02: case 0x04: case 0x05: case 0x07:
+		case 0x40: case 0x41: case 0x45:
+			__gb_sync(gb);
+			break;
+		default:
+			break;
+		}
+#endif
 		/* IO and Interrupts. */
 		switch(PEANUT_GB_GET_LSB16(addr))
 		{
 		/* Joypad */
 		case 0x00:
 			/* Only bits 5 and 4 are R/W.
-			 * The lower bits are overwritten later, and the two most
-			 * significant bits are unused. */
-			gb->hram_io[IO_JOYP] = val;
+			 * The lower bits are overwritten later.
+			 * The two most significant bits are unused,
+			 * but they must always be read as 1. */
+			gb->hram_io[IO_JOYP] = val | 0xC0;
 
 			/* Direction keys selected */
 			if((gb->hram_io[IO_JOYP] & 0x10) == 0)
@@ -1190,10 +1418,13 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 		{
 			uint16_t dma_addr;
 			uint16_t i;
-
+#if PEANUT_FULL_GBC_SUPPORT
+			dma_addr = (uint_fast16_t)(val % 0xF1) << 8;
+			gb->hram_io[IO_DMA] = (val % 0xF1);
+#else
 			dma_addr = (uint_fast16_t)val << 8;
 			gb->hram_io[IO_DMA] = val;
-
+#endif
 			for(i = 0; i < OAM_SIZE; i++)
 			{
 				gb->oam[i] = __gb_read(gb, dma_addr + i);
@@ -1236,10 +1467,98 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 			gb->hram_io[IO_WX] = val;
 			return;
 
+#if PEANUT_FULL_GBC_SUPPORT
+		/* Prepare Speed Switch*/
+		case 0x4D:
+			gb->cgb.doubleSpeedPrep = val & 1;
+			return;
+
+		/* CGB VRAM Bank*/
+		case 0x4F:
+			gb->cgb.vramBank = val & 0x01;
+			if(gb->cgb.cgbMode) gb->cgb.vramBankOffset = VRAM_ADDR - (gb->cgb.vramBank << 13);
+			return;
+#endif
 		/* Turn off boot ROM */
 		case 0x50:
 			gb->hram_io[IO_BOOT] = 0x01;
 			return;
+#if PEANUT_FULL_GBC_SUPPORT
+		/* DMA Register */
+		case 0x51:
+			gb->cgb.dmaSource = (gb->cgb.dmaSource & 0xFF) + (val << 8);
+			return;
+		case 0x52:
+			gb->cgb.dmaSource = (gb->cgb.dmaSource & 0xFF00) + val;
+			return;
+		case 0x53:
+			gb->cgb.dmaDest = (gb->cgb.dmaDest & 0xFF) + (val << 8);
+			return;
+		case 0x54:
+			gb->cgb.dmaDest = (gb->cgb.dmaDest & 0xFF00) + val;
+			return;
+
+		/* DMA Register*/
+		case 0x55:
+			gb->cgb.dmaSize = (val & 0x7F) + 1;
+			gb->cgb.dmaMode = val >> 7;
+			//DMA GBC
+			if(gb->cgb.dmaActive)
+			{  // Only transfer if dma is not active (=1) otherwise treat it as a termination
+				if(gb->cgb.cgbMode && (!gb->cgb.dmaMode))
+				{
+					for (int i = 0; i < (gb->cgb.dmaSize << 4); i++)
+					{
+						__gb_write(gb, ((gb->cgb.dmaDest & 0x1FF0) | 0x8000) + i, __gb_read(gb, (gb->cgb.dmaSource & 0xFFF0) + i));
+					}
+					gb->cgb.dmaSource += (gb->cgb.dmaSize << 4);
+					gb->cgb.dmaDest += (gb->cgb.dmaSize << 4);
+					gb->cgb.dmaSize = 0;
+				}
+			}
+			gb->cgb.dmaActive = gb->cgb.dmaMode ^ 1;  // set active if it's an HBlank DMA
+			return;
+
+		/* IR Register*/
+		case 0x56:
+			gb->hram_io[0x56] = val;
+			return;
+
+		/* CGB BG Palette Index*/
+		case 0x68:
+			gb->cgb.BGPaletteID = val & 0x3F;
+			gb->cgb.BGPaletteInc = val >> 7;
+			return;
+
+		/* CGB BG Palette*/
+		case 0x69:
+			gb->cgb.BGPalette[(gb->cgb.BGPaletteID & 0x3F)] = val;
+			fixPaletteTemp = (gb->cgb.BGPalette[(gb->cgb.BGPaletteID & 0x3E) + 1] << 8) + (gb->cgb.BGPalette[(gb->cgb.BGPaletteID & 0x3E)]);
+			gb->cgb.fixPalette[((gb->cgb.BGPaletteID & 0x3E) >> 1)] = PEANUT_GB_CGB_COLOUR(fixPaletteTemp);
+			if(gb->cgb.BGPaletteInc) gb->cgb.BGPaletteID = (gb->cgb.BGPaletteID + 1) & 0x3F;
+			return;
+
+		/* CGB OAM Palette Index*/
+		case 0x6A:
+			gb->cgb.OAMPaletteID = val & 0x3F;
+			gb->cgb.OAMPaletteInc = val >> 7;
+			return;
+
+		/* CGB OAM Palette*/
+		case 0x6B:
+			gb->cgb.OAMPalette[(gb->cgb.OAMPaletteID & 0x3F)] = val;
+			fixPaletteTemp = (gb->cgb.OAMPalette[(gb->cgb.OAMPaletteID & 0x3E) + 1] << 8) + (gb->cgb.OAMPalette[(gb->cgb.OAMPaletteID & 0x3E)]);
+			gb->cgb.fixPalette[0x20 + ((gb->cgb.OAMPaletteID & 0x3E) >> 1)] = PEANUT_GB_CGB_COLOUR(fixPaletteTemp);
+			if(gb->cgb.OAMPaletteInc) gb->cgb.OAMPaletteID = (gb->cgb.OAMPaletteID + 1) & 0x3F;
+			return;
+
+		/* CGB WRAM Bank*/
+		case 0x70:
+			gb->cgb.wramBank = val;
+			gb->cgb.wramBankOffset = WRAM_1_ADDR - (1 << 12);
+			if(gb->cgb.cgbMode && (gb->cgb.wramBank & 7) > 0) gb->cgb.wramBankOffset = WRAM_1_ADDR - ((gb->cgb.wramBank & 7) << 12);
+			return;
+#endif
 
 		/* Interrupt Enable Register */
 		case 0xFF:
@@ -1252,7 +1571,7 @@ void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 	return;
 }
 
-uint8_t __gb_execute_cb(struct gb_s *gb)
+PGB_HOT uint8_t __gb_execute_cb(struct gb_s *gb)
 {
 	uint8_t inst_cycles;
 	uint8_t cbop = __gb_read(gb, gb->cpu_reg.pc.reg++);
@@ -1458,7 +1777,81 @@ static int compare_sprites(const struct sprite_data *const sd1, const struct spr
 }
 #endif
 
-void __gb_draw_line(struct gb_s *gb)
+#if PEANUT_FULL_GBC_SUPPORT
+/* yomogame: CGB background/window renderer. Draws screen pixels
+ * [x, end_x) from one row of a tile map, starting at map pixel column map_x
+ * (wraps at 256, like the BG map), py being the pixel row within the tiles.
+ * Works a tile at a time with the attribute byte decoded once per tile,
+ * instead of re-evaluating CGB mode and attribute flags for every pixel.
+ * Output matches the generic per-pixel path: palette index
+ * ((attr & 7) << 2) + colour, and the attribute's BG-priority bit. */
+static PGB_HOT void __gb_cgb_draw_span(const struct gb_s *gb,
+		uint16_t map_row, uint8_t map_x, uint8_t py,
+		uint8_t x, uint8_t end_x, uint8_t *pixels, uint8_t *prio)
+{
+	const uint8_t *vram = gb->vram;
+	const uint8_t tile_select = gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT;
+
+	while(x < end_x)
+	{
+		const uint16_t map = map_row + (map_x >> 3);
+		const uint8_t idx = vram[map];
+		const uint8_t att = vram[map + 0x2000];
+		const uint8_t pal = (att & 0x07) << 2;
+		const uint8_t pr = att >> 7;
+		const uint8_t bx = map_x & 0x07;
+		uint8_t n = 8 - bx;
+		uint16_t tile;
+		uint8_t t1, t2;
+
+		if(tile_select)
+			tile = VRAM_TILES_1 + idx * 0x10;
+		else
+			tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
+
+		if(att & 0x08)
+			tile += 0x2000;	/* VRAM bank 1 */
+		tile += 2 * ((att & 0x40) ? (7 - py) : py);	/* Y flip */
+
+		t1 = vram[tile];
+		t2 = vram[tile + 1];
+
+		if(n > end_x - x)
+			n = end_x - x;
+
+		map_x += n;
+
+		if(att & 0x20)
+		{
+			/* X flip: leftmost pixel is bit 0. */
+			t1 >>= bx;
+			t2 >>= bx;
+			for(; n != 0; n--, x++)
+			{
+				pixels[x] = pal | (t1 & 1) | ((t2 & 1) << 1);
+				prio[x] = pr;
+				t1 >>= 1;
+				t2 >>= 1;
+			}
+		}
+		else
+		{
+			/* Leftmost pixel is bit 7. */
+			t1 <<= bx;
+			t2 <<= bx;
+			for(; n != 0; n--, x++)
+			{
+				pixels[x] = pal | (t1 >> 7) | ((t2 >> 6) & 2);
+				prio[x] = pr;
+				t1 <<= 1;
+				t2 <<= 1;
+			}
+		}
+	}
+}
+#endif
+
+PGB_HOT void __gb_draw_line(struct gb_s *gb)
 {
 	uint8_t pixels[160] = {0};
 
@@ -1469,6 +1862,9 @@ void __gb_draw_line(struct gb_s *gb)
 	if(gb->direct.frame_skip && !gb->display.frame_skip_count)
 		return;
 
+#if PEANUT_FULL_GBC_SUPPORT
+	uint8_t pixelsPrio[160] = {0};  //do these pixels have priority over OAM?
+#endif
 	/* If interlaced mode is activated, check if we need to draw the current
 	 * line. */
 	if(gb->direct.interlace)
@@ -1489,7 +1885,24 @@ void __gb_draw_line(struct gb_s *gb)
 	}
 
 	/* If background is enabled, draw it. */
+#if PEANUT_FULL_GBC_SUPPORT
+	if(gb->cgb.cgbMode)
+	{
+		/* In CGB mode the background is always drawn; LCDC bit 0
+		 * only controls BG-over-OBJ priority. */
+		const uint8_t bg_y = gb->hram_io[IO_LY] + gb->hram_io[IO_SCY];
+		const uint16_t bg_map =
+			((gb->hram_io[IO_LCDC] & LCDC_BG_MAP) ?
+			 VRAM_BMAP_2 : VRAM_BMAP_1)
+			+ (bg_y >> 3) * 0x20;
+
+		__gb_cgb_draw_span(gb, bg_map, gb->hram_io[IO_SCX],
+				bg_y & 0x07, 0, LCD_WIDTH, pixels, pixelsPrio);
+	}
+	else if(gb->hram_io[IO_LCDC] & LCDC_BG_ENABLE)
+#else
 	if(gb->hram_io[IO_LCDC] & LCDC_BG_ENABLE)
+#endif
 	{
 		uint8_t bg_y, disp_x, bg_x, idx, py, px, t1, t2;
 		uint16_t bg_map, tile;
@@ -1517,6 +1930,9 @@ void __gb_draw_line(struct gb_s *gb)
 
 		/* Get tile index for current background tile. */
 		idx = gb->vram[bg_map + (bg_x >> 3)];
+#if PEANUT_FULL_GBC_SUPPORT
+		uint8_t idxAtt = gb->vram[bg_map + (bg_x >> 3) + 0x2000];
+#endif
 		/* Y coordinate of tile pixel to draw. */
 		py = (bg_y & 0x07);
 		/* X coordinate of tile pixel to draw. */
@@ -1528,12 +1944,35 @@ void __gb_draw_line(struct gb_s *gb)
 		else
 			tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
 
+#if PEANUT_FULL_GBC_SUPPORT
+		if(gb->cgb.cgbMode)
+		{
+			if(idxAtt & 0x08) tile += 0x2000; //VRAM bank 2
+			if(idxAtt & 0x40) tile += 2 * (7 - py);
+		}
+		if(!(idxAtt & 0x40))
+		{
+			tile += 2 * py;
+		}
+
+		/* fetch first tile */
+		if(gb->cgb.cgbMode && (idxAtt & 0x20))
+		{  //Horizantal Flip
+			t1 = gb->vram[tile] << px;
+			t2 = gb->vram[tile + 1] << px;
+		}
+		else
+		{
+			t1 = gb->vram[tile] >> px;
+			t2 = gb->vram[tile + 1] >> px;
+		}
+#else
 		tile += 2 * py;
 
 		/* fetch first tile */
 		t1 = gb->vram[tile] >> px;
 		t2 = gb->vram[tile + 1] >> px;
-
+#endif
 		for(; disp_x != 0xFF; disp_x--)
 		{
 			uint8_t c;
@@ -1544,18 +1983,60 @@ void __gb_draw_line(struct gb_s *gb)
 				px = 0;
 				bg_x = disp_x + gb->hram_io[IO_SCX];
 				idx = gb->vram[bg_map + (bg_x >> 3)];
-
+#if PEANUT_FULL_GBC_SUPPORT
+				idxAtt = gb->vram[bg_map + (bg_x >> 3) + 0x2000];
+#endif
 				if(gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT)
 					tile = VRAM_TILES_1 + idx * 0x10;
 				else
 					tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
 
+#if PEANUT_FULL_GBC_SUPPORT
+				if(gb->cgb.cgbMode)
+				{
+					if(idxAtt & 0x08) tile += 0x2000; //VRAM bank 2
+					if(idxAtt & 0x40) tile += 2 * (7 - py);
+				}
+				if(!(idxAtt & 0x40))
+				{
+					tile += 2 * py;
+				}
+#else
 				tile += 2 * py;
+#endif
 				t1 = gb->vram[tile];
 				t2 = gb->vram[tile + 1];
 			}
 
 			/* copy background */
+#if PEANUT_FULL_GBC_SUPPORT
+			if(gb->cgb.cgbMode && (idxAtt & 0x20))
+			{  //Horizantal Flip
+				c = (((t1 & 0x80) >> 1) | (t2 & 0x80)) >> 6;
+				pixels[disp_x] = ((idxAtt & 0x07) << 2) + c;
+				pixelsPrio[disp_x] = (idxAtt >> 7);
+				t1 = t1 << 1;
+				t2 = t2 << 1;
+			}
+			else
+			{
+				c = (t1 & 0x1) | ((t2 & 0x1) << 1);
+				if(gb->cgb.cgbMode)
+				{
+					pixels[disp_x] = ((idxAtt & 0x07) << 2) + c;
+					pixelsPrio[disp_x] = (idxAtt >> 7);
+				}
+				else
+				{
+					pixels[disp_x] = gb->display.bg_palette[c];
+#if PEANUT_GB_12_COLOUR
+					pixels[disp_x] |= LCD_PALETTE_BG;
+#endif
+				}
+				t1 = t1 >> 1;
+				t2 = t2 >> 1;
+			}
+#else
 			c = (t1 & 0x1) | ((t2 & 0x1) << 1);
 			pixels[disp_x] = gb->display.bg_palette[c];
 #if PEANUT_GB_12_COLOUR
@@ -1563,11 +2044,35 @@ void __gb_draw_line(struct gb_s *gb)
 #endif
 			t1 = t1 >> 1;
 			t2 = t2 >> 1;
+#endif
 			px++;
 		}
 	}
 
 	/* draw window */
+#if PEANUT_FULL_GBC_SUPPORT
+	if(gb->cgb.cgbMode)
+	{
+		if(gb->hram_io[IO_LCDC] & LCDC_WINDOW_ENABLE
+				&& gb->hram_io[IO_LY] >= gb->display.WY
+				&& gb->hram_io[IO_WX] <= 166)
+		{
+			const uint8_t wx = gb->hram_io[IO_WX];
+			const uint8_t start_x = wx < 7 ? 0 : wx - 7;
+			const uint16_t win_line =
+				((gb->hram_io[IO_LCDC] & LCDC_WINDOW_MAP) ?
+				 VRAM_BMAP_2 : VRAM_BMAP_1)
+				+ (gb->display.window_clear >> 3) * 0x20;
+
+			__gb_cgb_draw_span(gb, win_line,
+					(uint8_t)(start_x - wx + 7),
+					gb->display.window_clear & 0x07,
+					start_x, LCD_WIDTH, pixels, pixelsPrio);
+			gb->display.window_clear++; // advance window line
+		}
+	}
+	else
+#endif
 	if(gb->hram_io[IO_LCDC] & LCDC_WINDOW_ENABLE
 			&& gb->hram_io[IO_LY] >= gb->display.WY
 			&& gb->hram_io[IO_WX] <= 166)
@@ -1587,18 +2092,44 @@ void __gb_draw_line(struct gb_s *gb)
 		py = gb->display.window_clear & 0x07;
 		px = 7 - (win_x & 0x07);
 		idx = gb->vram[win_line + (win_x >> 3)];
+#if PEANUT_FULL_GBC_SUPPORT
+		uint8_t idxAtt = gb->vram[win_line + (win_x >> 3) + 0x2000];
+#endif
 
 		if(gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT)
 			tile = VRAM_TILES_1 + idx * 0x10;
 		else
 			tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
 
+#if PEANUT_FULL_GBC_SUPPORT
+		if(gb->cgb.cgbMode)
+		{
+			if(idxAtt & 0x08) tile += 0x2000; //VRAM bank 2
+			if(idxAtt & 0x40) tile += 2 * (7 - py);
+		}
+		if(!(idxAtt & 0x40))
+		{
+			tile += 2 * py;
+		}
+
+		// fetch first tile
+		if(gb->cgb.cgbMode && (idxAtt & 0x20))
+		{  //Horizantal Flip
+			t1 = gb->vram[tile] << px;
+			t2 = gb->vram[tile + 1] << px;
+		}
+		else
+		{
+			t1 = gb->vram[tile] >> px;
+			t2 = gb->vram[tile + 1] >> px;
+		}
+#else
 		tile += 2 * py;
 
 		// fetch first tile
 		t1 = gb->vram[tile] >> px;
 		t2 = gb->vram[tile + 1] >> px;
-
+#endif
 		// loop & copy window
 		end = (gb->hram_io[IO_WX] < 7 ? 0 : gb->hram_io[IO_WX] - 7) - 1;
 
@@ -1612,18 +2143,61 @@ void __gb_draw_line(struct gb_s *gb)
 				px = 0;
 				win_x = disp_x - gb->hram_io[IO_WX] + 7;
 				idx = gb->vram[win_line + (win_x >> 3)];
+#if PEANUT_FULL_GBC_SUPPORT
+				idxAtt = gb->vram[win_line + (win_x >> 3) + 0x2000];
+#endif
 
 				if(gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT)
 					tile = VRAM_TILES_1 + idx * 0x10;
 				else
 					tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
 
+#if PEANUT_FULL_GBC_SUPPORT
+				if(gb->cgb.cgbMode)
+				{
+					if(idxAtt & 0x08) tile += 0x2000; //VRAM bank 2
+					if(idxAtt & 0x40) tile += 2 * (7 - py);
+				}
+				if(!(idxAtt & 0x40))
+				{
+					tile += 2 * py;
+				}
+#else
 				tile += 2 * py;
+#endif
 				t1 = gb->vram[tile];
 				t2 = gb->vram[tile + 1];
 			}
 
 			// copy window
+#if PEANUT_FULL_GBC_SUPPORT
+			if(idxAtt & 0x20)
+			{  //Horizantal Flip
+				c = (((t1 & 0x80) >> 1) | (t2 & 0x80)) >> 6;
+				pixels[disp_x] = ((idxAtt & 0x07) << 2) + c;
+				pixelsPrio[disp_x] = (idxAtt >> 7);
+				t1 = t1 << 1;
+				t2 = t2 << 1;
+			}
+			else
+			{
+				c = (t1 & 0x1) | ((t2 & 0x1) << 1);
+				if(gb->cgb.cgbMode)
+				{
+					pixels[disp_x] = ((idxAtt & 0x07) << 2) + c;
+					pixelsPrio[disp_x] = (idxAtt >> 7);
+				}
+				else
+				{
+					pixels[disp_x] = gb->display.bg_palette[c];
+#if PEANUT_GB_12_COLOUR
+					pixels[disp_x] |= LCD_PALETTE_BG;
+#endif
+				}
+				t1 = t1 >> 1;
+				t2 = t2 >> 1;
+			}
+#else
 			c = (t1 & 0x1) | ((t2 & 0x1) << 1);
 			pixels[disp_x] = gb->display.bg_palette[c];
 #if PEANUT_GB_12_COLOUR
@@ -1631,6 +2205,7 @@ void __gb_draw_line(struct gb_s *gb)
 #endif
 			t1 = t1 >> 1;
 			t2 = t2 >> 1;
+#endif
 			px++;
 		}
 
@@ -1659,7 +2234,7 @@ void __gb_draw_line(struct gb_s *gb)
 			uint8_t OX = gb->oam[4 * sprite_number + 1];
 
 			/* If sprite isn't on this line, continue. */
-			if (gb->hram_io[IO_LY] +
+			if(gb->hram_io[IO_LY] +
 				(gb->hram_io[IO_LCDC] & LCDC_OBJ_SIZE ? 0 : 8) >= OY
 					|| gb->hram_io[IO_LY] + 16 < OY)
 				continue;
@@ -1668,6 +2243,18 @@ void __gb_draw_line(struct gb_s *gb)
 
 			current.sprite_number = sprite_number;
 			current.x = OX;
+
+#if PEANUT_FULL_GBC_SUPPORT
+			/* In CGB mode, object priority depends only on the OAM
+			 * position, so the first ten objects found are drawn. */
+			if(gb->cgb.cgbMode)
+			{
+				sprites_to_render[number_of_sprites++] = current;
+				if(number_of_sprites == MAX_SPRITES_LINE)
+					break;
+				continue;
+			}
+#endif
 
 			uint8_t place;
 			for (place = number_of_sprites; place != 0; place--)
@@ -1731,8 +2318,18 @@ void __gb_draw_line(struct gb_s *gb)
 				py = (gb->hram_io[IO_LCDC] & LCDC_OBJ_SIZE ? 15 : 7) - py;
 
 			// fetch the tile
-			t1 = gb->vram[VRAM_TILES_1 + OT * 0x10 + 2 * py];
-			t2 = gb->vram[VRAM_TILES_1 + OT * 0x10 + 2 * py + 1];
+#if PEANUT_FULL_GBC_SUPPORT
+			if(gb->cgb.cgbMode)
+			{
+				t1 = gb->vram[((OF & OBJ_BANK) << 10) + VRAM_TILES_1 + OT * 0x10 + 2 * py];
+				t2 = gb->vram[((OF & OBJ_BANK) << 10) + VRAM_TILES_1 + OT * 0x10 + 2 * py + 1];
+			}
+			else
+#endif
+			{
+				t1 = gb->vram[VRAM_TILES_1 + OT * 0x10 + 2 * py];
+				t2 = gb->vram[VRAM_TILES_1 + OT * 0x10 + 2 * py + 1];
+			}
 
 			// handle x flip
 			if(OF & OBJ_FLIP_X)
@@ -1761,7 +2358,22 @@ void __gb_draw_line(struct gb_s *gb)
 			{
 				uint8_t c = (t1 & 0x1) | ((t2 & 0x1) << 1);
 				// check transparency / sprite overlap / background overlap
+#if PEANUT_FULL_GBC_SUPPORT
+				if(gb->cgb.cgbMode)
+				{
+					uint8_t isBackgroundDisabled = c && !(gb->hram_io[IO_LCDC] & LCDC_BG_ENABLE);
+					uint8_t isPixelPriorityNonConflicting = c &&
+															!(pixelsPrio[disp_x] && (pixels[disp_x] & 0x3)) &&
+															!((OF & OBJ_PRIORITY) && (pixels[disp_x] & 0x3));
 
+					if(isBackgroundDisabled || isPixelPriorityNonConflicting)
+					{
+						/* Set pixel colour. */
+						pixels[disp_x] = ((OF & OBJ_CGB_PALETTE) << 2) + c + 0x20;  // add 0x20 to differentiate from BG
+					}
+				}
+				else
+#endif
 				if(c && !(OF & OBJ_PRIORITY && !((pixels[disp_x] & 0x3) == gb->display.bg_palette[0])))
 				{
 					/* Set pixel colour. */
@@ -1771,6 +2383,10 @@ void __gb_draw_line(struct gb_s *gb)
 #if PEANUT_GB_12_COLOUR
 					/* Set pixel palette (OBJ0 or OBJ1). */
 					pixels[disp_x] |= (OF & OBJ_PALETTE);
+#endif
+#if PEANUT_FULL_GBC_SUPPORT && PEANUT_GB_12_COLOUR
+					/* Deselect BG palette. */
+					pixels[disp_x] &= ~LCD_PALETTE_BG;
 #endif
 				}
 
@@ -1784,10 +2400,112 @@ void __gb_draw_line(struct gb_s *gb)
 }
 #endif
 
+/* yomogame: number of CPU cycles a halted CPU can skip until the next event
+ * that may raise an interrupt or change LCD state: a serial transfer
+ * completing, a TIMA tick, or the next LCD mode transition (OAM scan ends at
+ * LCD_MODE2_OAM_SCAN_END, drawing ends at LCD_MODE3_LCD_DRAW_END, the line
+ * ends at LCD_LINE_CYCLES). Recomputed on every step of the halt loop, so a
+ * halted CPU advances event to event instead of a few cycles at a time. */
+static PGB_HOT uint_fast16_t __gb_halt_cycles(const struct gb_s *gb)
+{
+	static const uint_fast16_t TAC_CYCLES[4] = {1024, 16, 64, 256};
+	int_fast32_t halt_cycles = INT_FAST16_MAX;
+
+	if(gb->hram_io[IO_SC] & SERIAL_SC_TX_START)
+	{
+		int_fast32_t serial_cycles = (int_fast32_t)SERIAL_CYCLES -
+			(int_fast32_t)gb->counter.serial_count;
+
+		if(serial_cycles < halt_cycles)
+			halt_cycles = serial_cycles;
+	}
+
+	if(gb->hram_io[IO_TAC] & IO_TAC_ENABLE_MASK)
+	{
+		int_fast32_t tac_cycles = (int_fast32_t)TAC_CYCLES[gb->hram_io[IO_TAC] & IO_TAC_RATE_MASK] -
+			(int_fast32_t)gb->counter.tima_count;
+
+		if(tac_cycles < halt_cycles)
+			halt_cycles = tac_cycles;
+	}
+
+	if((gb->hram_io[IO_LCDC] & LCDC_ENABLE))
+	{
+		int_fast32_t lcd_cycles;
+
+		switch(gb->hram_io[IO_STAT] & STAT_MODE)
+		{
+		case IO_STAT_MODE_OAM_SCAN:
+			lcd_cycles = LCD_MODE2_OAM_SCAN_END;
+			break;
+		case IO_STAT_MODE_LCD_DRAW:
+			lcd_cycles = LCD_MODE3_LCD_DRAW_END;
+			break;
+		default: /* HBlank or VBlank: until the next line. */
+			lcd_cycles = LCD_LINE_CYCLES;
+			break;
+		}
+		lcd_cycles -= (int_fast32_t)gb->counter.lcd_count;
+
+#if PEANUT_FULL_GBC_SUPPORT
+		/* In double speed mode the LCD runs at half the CPU
+		 * clock, so it takes twice as many CPU cycles. */
+		lcd_cycles <<= gb->cgb.doubleSpeed;
+#endif
+		if(lcd_cycles < halt_cycles)
+			halt_cycles = lcd_cycles;
+	}
+
+	/* Already at/past an event: make minimal progress. */
+	if(halt_cycles <= 0)
+		halt_cycles = 4;
+
+	return (uint_fast16_t)halt_cycles;
+}
+
+#if PEANUT_GB_LAZY_TIMING
+/* yomogame: pending cycles at which the next observable timing event
+ * happens (see PEANUT_GB_LAZY_TIMING). Same events as a halted CPU waits
+ * for, plus the frame end while the LCD is off. */
+static PGB_HOT uint_fast32_t __gb_next_event(const struct gb_s *gb)
+{
+	uint_fast32_t next = __gb_halt_cycles(gb);
+
+	if(!(gb->hram_io[IO_LCDC] & LCDC_ENABLE))
+	{
+		uint_fast32_t frame = gb->counter.lcd_off_count < LCD_FRAME_CYCLES ?
+			LCD_FRAME_CYCLES - gb->counter.lcd_off_count : 4;
+
+		if(frame < next)
+			next = frame;
+	}
+
+	return next;
+}
+#endif
+
+#if PEANUT_GB_LAZY_TIMING
+/* yomogame: apply pending cycles to the timing state now, and make the next
+ * instruction re-plan the next event. Used before anything that reads the
+ * counters or changes when the next event happens. */
+static PGB_HOT void __gb_sync(struct gb_s *gb)
+{
+	if(gb->counter.pending != 0)
+	{
+		uint_fast16_t cycles = (uint_fast16_t)gb->counter.pending;
+
+		gb->counter.pending = 0;
+		__gb_process_cycles(gb, cycles);
+	}
+	gb->counter.next_event = 0;
+}
+#endif
+
+
 /**
  * Internal function used to step the CPU.
  */
-void __gb_step_cpu(struct gb_s *gb)
+PGB_HOT void __gb_step_cpu(struct gb_s *gb)
 {
 	uint8_t opcode;
 	uint_fast16_t inst_cycles;
@@ -1813,7 +2531,6 @@ void __gb_step_cpu(struct gb_s *gb)
 		12,12,8, 4, 0,16, 8,16,12, 8,16, 4, 0, 0, 8,16	/* 0xF0 */
 		/* *INDENT-ON* */
 	};
-	static const uint_fast16_t TAC_CYCLES[4] = {1024, 16, 64, 256};
 
 	/* Handle interrupts */
 	/* If gb_halt is positive, then an interrupt must have occurred by the
@@ -1956,6 +2673,16 @@ void __gb_step_cpu(struct gb_s *gb)
 
 	case 0x10: /* STOP */
 		//gb->gb_halt = true;
+#if PEANUT_FULL_GBC_SUPPORT
+		if(gb->cgb.cgbMode & gb->cgb.doubleSpeedPrep)
+		{
+# if PEANUT_GB_LAZY_TIMING
+			__gb_sync(gb);
+# endif
+			gb->cgb.doubleSpeedPrep = 0;
+			gb->cgb.doubleSpeed ^= 1;
+		}
+#endif
 		break;
 
 	case 0x11: /* LD DE, imm */
@@ -2045,6 +2772,17 @@ void __gb_step_cpu(struct gb_s *gb)
 			int8_t temp = (int8_t) __gb_read(gb, gb->cpu_reg.pc.reg++);
 			gb->cpu_reg.pc.reg += temp;
 			inst_cycles += 4;
+#if PEANUT_GB_IDLE_LOOP_SKIP
+			if(temp == -3 && __gb_read(gb, gb->cpu_reg.pc.reg) == 0xBE)
+			{
+				if(gb->gb_ime &&
+					((gb->cpu_reg.hl.reg >= WRAM_0_ADDR && gb->cpu_reg.hl.reg < ECHO_ADDR) ||
+					 (gb->cpu_reg.hl.reg >= HRAM_ADDR && gb->cpu_reg.hl.reg < INTR_EN_ADDR)))
+					goto pgb_halt;
+				if(gb->cpu_reg.hl.reg == 0xFF44)
+					PGB_SKIP_TO_NEXT_EVENT();
+			}
+#endif
 		}
 		else
 			gb->cpu_reg.pc.reg++;
@@ -2115,6 +2853,17 @@ void __gb_step_cpu(struct gb_s *gb)
 			int8_t temp = (int8_t) __gb_read(gb, gb->cpu_reg.pc.reg++);
 			gb->cpu_reg.pc.reg += temp;
 			inst_cycles += 4;
+#if PEANUT_GB_IDLE_LOOP_SKIP
+			if(temp == -3 && __gb_read(gb, gb->cpu_reg.pc.reg) == 0xBE)
+			{
+				if(gb->gb_ime &&
+					((gb->cpu_reg.hl.reg >= WRAM_0_ADDR && gb->cpu_reg.hl.reg < ECHO_ADDR) ||
+					 (gb->cpu_reg.hl.reg >= HRAM_ADDR && gb->cpu_reg.hl.reg < INTR_EN_ADDR)))
+					goto pgb_halt;
+				if(gb->cpu_reg.hl.reg == 0xFF44)
+					PGB_SKIP_TO_NEXT_EVENT();
+			}
+#endif
 		}
 		else
 			gb->cpu_reg.pc.reg++;
@@ -2468,65 +3217,16 @@ void __gb_step_cpu(struct gb_s *gb)
 		break;
 
 	case 0x76: /* HALT */
+#if PEANUT_GB_IDLE_LOOP_SKIP
+	pgb_halt:
+#endif
 	{
-		int_fast16_t halt_cycles = INT_FAST16_MAX;
-
 		/* TODO: Emulate HALT bug? */
+#if PEANUT_GB_LAZY_TIMING
+		__gb_sync(gb);
+#endif
 		gb->gb_halt = true;
-
-		if(gb->hram_io[IO_SC] & SERIAL_SC_TX_START)
-		{
-			int serial_cycles = SERIAL_CYCLES -
-				gb->counter.serial_count;
-
-			if(serial_cycles < halt_cycles)
-				halt_cycles = serial_cycles;
-		}
-
-		if(gb->hram_io[IO_TAC] & IO_TAC_ENABLE_MASK)
-		{
-			int tac_cycles = TAC_CYCLES[gb->hram_io[IO_TAC] & IO_TAC_RATE_MASK] -
-				gb->counter.tima_count;
-
-			if(tac_cycles < halt_cycles)
-				halt_cycles = tac_cycles;
-		}
-
-		if((gb->hram_io[IO_LCDC] & LCDC_ENABLE))
-		{
-			int lcd_cycles;
-
-			/* If LCD is in HBlank, calculate the number of cycles
-			 * until the end of HBlank and the start of mode 2 or
-			 * mode 1. */
-			if((gb->hram_io[IO_STAT] & STAT_MODE) == IO_STAT_MODE_HBLANK)
-			{
-				lcd_cycles = LCD_MODE0_HBLANK_MAX_DRUATION - gb->counter.lcd_count;
-			}
-			else if((gb->hram_io[IO_STAT] & STAT_MODE) == IO_STAT_MODE_OAM_SCAN)
-			{
-				lcd_cycles = LCD_MODE3_LCD_DRAW_MIN_DURATION - gb->counter.lcd_count;
-			}
-			else if((gb->hram_io[IO_STAT] & STAT_MODE) == IO_STAT_MODE_LCD_DRAW)
-			{
-				lcd_cycles = LCD_MODE0_HBLANK_MAX_DRUATION - gb->counter.lcd_count;
-			}
-			else
-			{
-				/* VBlank */
-				lcd_cycles = LCD_LINE_CYCLES - gb->counter.lcd_count;
-			}
-
-			if(lcd_cycles < halt_cycles)
-				halt_cycles = lcd_cycles;
-		}
-
-		/* Some halt cycles may already be very high, so make sure we
-		 * don't underflow here. */
-		if(halt_cycles <= 0)
-			halt_cycles = 4;
-
-		inst_cycles = (uint_fast16_t)halt_cycles;
+		inst_cycles = __gb_halt_cycles(gb);
 		break;
 	}
 
@@ -3272,6 +3972,33 @@ void __gb_step_cpu(struct gb_s *gb)
 		PGB_UNREACHABLE();
 	}
 
+#if PEANUT_GB_LAZY_TIMING
+	if(PGB_LIKELY(!gb->gb_halt))
+	{
+		gb->counter.pending += inst_cycles;
+		/* Fast path: no timing event reached yet. */
+		if(PGB_LIKELY(gb->counter.pending < gb->counter.next_event))
+			return;
+		inst_cycles = (uint_fast16_t)gb->counter.pending;
+	}
+	/* (A HALT synchronised the counters before planning inst_cycles.) */
+	gb->counter.pending = 0;
+	__gb_process_cycles(gb, inst_cycles);
+	gb->counter.next_event = __gb_next_event(gb);
+#else
+	__gb_process_cycles(gb, inst_cycles);
+#endif
+}
+
+/**
+ * Advance timers, serial and the LCD by inst_cycles CPU cycles. While the
+ * CPU is halted, keep advancing event to event until an interrupt is
+ * pending.
+ */
+static PGB_HOT void __gb_process_cycles(struct gb_s *gb, uint_fast16_t inst_cycles)
+{
+	static const uint_fast16_t TAC_CYCLES[4] = {1024, 16, 64, 256};
+
 	do
 	{
 		/* DIV register timing */
@@ -3332,15 +4059,22 @@ void __gb_step_cpu(struct gb_s *gb)
 		/* Check serial transmission. */
 		if(gb->hram_io[IO_SC] & SERIAL_SC_TX_START)
 		{
+			unsigned int serial_cycles = SERIAL_CYCLES_1KB;
+
 			/* If new transfer, call TX function. */
 			if(gb->counter.serial_count == 0 &&
 				gb->gb_serial_tx != NULL)
 				(gb->gb_serial_tx)(gb, gb->hram_io[IO_SB]);
 
+#if PEANUT_FULL_GBC_SUPPORT
+			if(gb->hram_io[IO_SC] & 0x3)
+				serial_cycles = SERIAL_CYCLES_32KB;
+#endif
+
 			gb->counter.serial_count += inst_cycles;
 
 			/* If it's time to receive byte, call RX function. */
-			if(gb->counter.serial_count >= SERIAL_CYCLES)
+			if(gb->counter.serial_count >= serial_cycles)
 			{
 				/* If RX can be done, do it. */
 				/* If RX failed, do not change SB if using external
@@ -3415,7 +4149,12 @@ void __gb_step_cpu(struct gb_s *gb)
 		}
 
 		/* LCD Timing */
-		gb->counter.lcd_count += inst_cycles;
+#if PEANUT_FULL_GBC_SUPPORT
+		if(inst_cycles > 1)
+			gb->counter.lcd_count += (inst_cycles >> gb->cgb.doubleSpeed);
+		else
+#endif
+			gb->counter.lcd_count += inst_cycles;
 
 		/* New Scanline. HBlank -> VBlank or OAM Scan */
 		if(gb->counter.lcd_count >= LCD_LINE_CYCLES)
@@ -3504,6 +4243,20 @@ void __gb_step_cpu(struct gb_s *gb)
 		{
 			gb->hram_io[IO_STAT] = (gb->hram_io[IO_STAT] & ~STAT_MODE) | IO_STAT_MODE_HBLANK;
 
+#if PEANUT_FULL_GBC_SUPPORT
+			/* HBlank DMA: transfer one 16 byte block per HBlank. */
+			if(gb->cgb.cgbMode && !gb->cgb.dmaActive && gb->cgb.dmaMode)
+			{
+				for (uint8_t i = 0; i < 0x10; i++)
+				{
+					__gb_write(gb, ((gb->cgb.dmaDest & 0x1FF0) | 0x8000) + i,
+						   __gb_read(gb, (gb->cgb.dmaSource & 0xFFF0) + i));
+				}
+				gb->cgb.dmaSource += 0x10;
+				gb->cgb.dmaDest += 0x10;
+				if(!(--gb->cgb.dmaSize)) gb->cgb.dmaActive = 1;
+			}
+#endif
 			if(gb->hram_io[IO_STAT] & STAT_MODE_0_INTR)
 				gb->hram_io[IO_IF] |= LCDC_INTR;
 
@@ -3524,11 +4277,15 @@ void __gb_step_cpu(struct gb_s *gb)
 			if (gb->counter.lcd_count < LCD_MODE3_LCD_DRAW_MIN_DURATION)
 				inst_cycles = LCD_MODE3_LCD_DRAW_MIN_DURATION - gb->counter.lcd_count;
 		}
+
+		/* Still halted: skip straight to the next event. */
+		if(gb->gb_halt)
+			inst_cycles = __gb_halt_cycles(gb);
 	} while(gb->gb_halt && (gb->hram_io[IO_IF] & gb->hram_io[IO_IE]) == 0);
 	/* If halted, loop until an interrupt occurs. */
 }
 
-void gb_run_frame(struct gb_s *gb)
+PGB_HOT void gb_run_frame(struct gb_s *gb)
 {
 	gb->gb_frame = false;
 
@@ -3645,6 +4402,20 @@ void gb_reset(struct gb_s *gb)
 		gb->hram_io[IO_LCDC] = 0x91;
 		gb->hram_io[IO_STAT] = 0x85;
 		gb->hram_io[IO_BOOT] = 0x01;
+#if PEANUT_FULL_GBC_SUPPORT
+		if(gb->cgb.cgbMode)
+		{
+			gb->cpu_reg.a = 0x11;
+			gb->cpu_reg.f.f_bits.z = 1;
+			gb->cpu_reg.f.f_bits.n = 0;
+			gb->cpu_reg.f.f_bits.h = hdr_chk;
+			gb->cpu_reg.f.f_bits.c = hdr_chk;
+			gb->cpu_reg.bc.reg = 0x0000;
+			gb->cpu_reg.de.reg = 0x0008;
+			gb->cpu_reg.hl.reg = 0x007C;
+			gb->hram_io[IO_DIV] = 0xFF;
+		}
+#endif
 
 		__gb_write(gb, 0xFF26, 0xF1);
 
@@ -3667,11 +4438,16 @@ void gb_reset(struct gb_s *gb)
 	gb->counter.serial_count = 0;
 	gb->counter.rtc_count = 0;
 	gb->counter.lcd_off_count = 0;
+	gb->counter.pending = 0;
+	gb->counter.next_event = 0;
 
 	gb->direct.joypad = 0xFF;
 	gb->hram_io[IO_JOYP] = 0xCF;
 	gb->hram_io[IO_SB  ] = 0x00;
 	gb->hram_io[IO_SC  ] = 0x7E;
+#if PEANUT_FULL_GBC_SUPPORT
+	if(gb->cgb.cgbMode) gb->hram_io[IO_SC] = 0x7F;
+#endif
 	/* DIV */
 	gb->hram_io[IO_TIMA] = 0x00;
 	gb->hram_io[IO_TMA ] = 0x00;
@@ -3691,6 +4467,31 @@ void gb_reset(struct gb_s *gb)
 	gb->hram_io[IO_WX] = 0x00;
 	gb->hram_io[IO_IE] = 0x00;
 	gb->hram_io[IO_IF] = 0xE1;
+#if PEANUT_FULL_GBC_SUPPORT
+	/* Initialize some CGB registers */
+	gb->cgb.doubleSpeed = 0;
+	gb->cgb.doubleSpeedPrep = 0;
+	gb->cgb.wramBank = 1;
+	gb->cgb.wramBankOffset = WRAM_0_ADDR;
+	gb->cgb.vramBank = 0;
+	gb->cgb.vramBankOffset = VRAM_ADDR;
+	for (int i = 0; i < 0x20; i++)
+	{
+		gb->cgb.OAMPalette[(i << 1)] = gb->cgb.BGPalette[(i << 1)] = 0x7F;
+		gb->cgb.OAMPalette[(i << 1) + 1] = gb->cgb.BGPalette[(i << 1) + 1] = 0xFF;
+	}
+	for (int i = 0; i < 0x40; i++)
+		gb->cgb.fixPalette[i] = PEANUT_GB_CGB_COLOUR(0x7FFF);
+	gb->cgb.OAMPaletteID = 0;
+	gb->cgb.BGPaletteID = 0;
+	gb->cgb.OAMPaletteInc = 0;
+	gb->cgb.BGPaletteInc = 0;
+	gb->cgb.dmaActive = 1;  // Not active
+	gb->cgb.dmaMode = 0;
+	gb->cgb.dmaSize = 0;
+	gb->cgb.dmaSource = 0;
+	gb->cgb.dmaDest = 0;
+#endif
 }
 
 enum gb_init_error_e gb_init(struct gb_s *gb,
@@ -3700,6 +4501,9 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 			     void (*gb_error)(struct gb_s*, const enum gb_error_e, const uint16_t),
 			     void *priv)
 {
+#if PEANUT_FULL_GBC_SUPPORT
+	const uint16_t cgb_flag = 0x0143;
+#endif
 	const uint16_t mbc_location = 0x0147;
 	const uint16_t bank_count_location = 0x0148;
 	const uint16_t ram_size_location = 0x0149;
@@ -3738,6 +4542,7 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 	gb->gb_cart_ram_write = gb_cart_ram_write;
 	gb->gb_error = gb_error;
 	gb->direct.priv = priv;
+	gb->direct.rom = NULL;
 
 	/* Initialise serial transfer function to NULL. If the front-end does
 	 * not provide serial support, Peanut-GB will emulate no cable connected
@@ -3761,6 +4566,9 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 
 	/* Check if cartridge type is supported, and set MBC type. */
 	{
+#if PEANUT_FULL_GBC_SUPPORT
+		gb->cgb.cgbMode = (gb->gb_rom_read(gb, cgb_flag) & 0x80) >> 7;
+#endif
 		const uint8_t mbc_value = gb->gb_rom_read(gb, mbc_location);
 
 		if(mbc_value > sizeof(cart_mbc) - 1 ||
