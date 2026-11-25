@@ -10,10 +10,26 @@
 
 namespace power {
 
-// Battery voltage -> percentage. Linear over 3.3-4.2V: crude for a LiPo, but
-// both boards use it so the readout is comparable.
+// Battery voltage -> percentage, interpolated over a generic 1S LiPo
+// (LiCoO2) resting-voltage curve. The EEMB LP103454 datasheet has no
+// discharge curve; this table matches its air-shipment voltage (3.72-3.78V,
+// i.e. <=30%). 0% is the low-battery shutdown voltage (Power::kShutdownMv),
+// not the cell's 2.75V cut-off. Reads high while charging.
 inline int percent_from_mv(int mv) {
-  return (int)constrain((mv - 3300) * 100 / (4200 - 3300), 0, 100);
+  static constexpr struct { int mv, pct; } kCurve[] = {
+    {3300, 0}, {3610, 5}, {3690, 10}, {3730, 20}, {3770, 30}, {3800, 40},
+    {3840, 50}, {3870, 60}, {3980, 75}, {4080, 85}, {4200, 100},
+  };
+  constexpr int n = sizeof(kCurve) / sizeof(kCurve[0]);
+  if (mv <= kCurve[0].mv) return 0;
+  for (int i = 1; i < n; i++) {
+    if (mv < kCurve[i].mv) {
+      const auto& a = kCurve[i - 1];
+      const auto& b = kCurve[i];
+      return a.pct + (mv - a.mv) * (b.pct - a.pct) / (b.mv - a.mv);
+    }
+  }
+  return 100;
 }
 
 struct Status {
@@ -91,6 +107,8 @@ class Power {
       if (!present_) return;
       apply_settings();
 
+      log_faults();
+
       uint8_t batv, stat;
       if (read(kRegBatv, batv) && read(kRegStatus, stat)) {
         // REG0E BATV[6:0]: 2.304V + 20mV/LSB (from the conversion started
@@ -145,6 +163,7 @@ class Power {
     static constexpr uint8_t kRegTimer    = 0x07; // WATCHDOG[5:4]
     static constexpr uint8_t kRegMisc     = 0x09; // BATFET_DIS[5] BATFET_DLY[3]
     static constexpr uint8_t kRegStatus   = 0x0B;
+    static constexpr uint8_t kRegFault    = 0x0C; // WATCHDOG[7] BOOST[6] CHRG[5:4] BAT[3] NTC[2:0]
     static constexpr uint8_t kRegBatv     = 0x0E;
     static constexpr uint8_t kRegPartInfo = 0x14;
 
@@ -167,6 +186,7 @@ class Power {
     bool present_{false};
     Status status_;
     uint8_t last_stat_{0xFF};
+    uint8_t last_fault_{0};
     int low_count_{0};
 
     void apply_settings() {
@@ -178,6 +198,18 @@ class Power {
       update(kRegCtrl2, kAutoDpdmEn, 0);
       update(kRegIchg, 0x7F, (uint8_t)(kIchgMa / 64));
       update(kRegInput, 0x3F, (uint8_t)((kIinlimMa - 100) / 50));
+    }
+
+    // REG0C latches faults until read, so the first read reports what happened
+    // since the last poll and the second the current state. Logged only when
+    // either is non-zero or changes; the STAT LED blinks at 1Hz on a fault.
+    void log_faults() {
+      uint8_t latched, now;
+      if (!read(kRegFault, latched) || !read(kRegFault, now)) return;
+      if (latched == 0 && now == last_fault_) return;
+      last_fault_ = now;
+      Serial.printf("[power] REG0C latched=0x%02X now=0x%02X (CHRG_FAULT=%d BAT_FAULT=%d NTC_FAULT=%d)\n",
+                    latched, now, (latched >> 4) & 0x3, (latched >> 3) & 1, latched & 0x7);
     }
 
     // One-shot ADC conversion; the result is read on the next poll.
