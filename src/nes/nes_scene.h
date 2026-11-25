@@ -171,8 +171,19 @@ class NesScene : public Scene {
       input::ButtonState b = ctx.buttons.get();
       if (b.A && !prev_.A) { start_emu(ctx); prev_ = b; return nullptr; }
       if (b.B && !prev_.B) { return make_select_scene(); }
-      if (b.DOWN && !prev_.DOWN && selected_ < rom_count_ - 1) { selected_++; dirty_ = true; }
-      if (b.UP   && !prev_.UP   && selected_ > 0)              { selected_--; dirty_ = true; }
+      int prev_selected = selected_, prev_top = list_top();
+      if (b.DOWN && !prev_.DOWN && selected_ < rom_count_ - 1) selected_++;
+      if (b.UP   && !prev_.UP   && selected_ > 0)              selected_--;
+      // Cursor moves repaint only what changed: a full redraw starts with
+      // fillScreen, which shows as a black flash on every move.
+      if (selected_ != prev_selected) {
+        if (list_top() != prev_top) {
+          draw_rows(ctx.screen);
+        } else {
+          draw_row(ctx.screen, prev_selected);
+          draw_row(ctx.screen, selected_);
+        }
+      }
       prev_ = b;
       return nullptr;
     }
@@ -184,20 +195,35 @@ class NesScene : public Scene {
       s.setTextColor(TFT_GOLD, TFT_BLACK);
       s.drawString("SELECT ROM", SCREEN_W / 2, 10, 2);
 
-      s.setTextDatum(ML_DATUM);   // middle-left: vertically centers each row's text in its bar
-      int top = selected_ < 6 ? 0 : selected_ - 5;
-      const int bar_h = 18;
-      for (int i = 0; i < 6 && top + i < rom_count_; i++) {
-        int idx = top + i;
-        int y = 45 + i * 28;   // vertical center of this row
-        bool sel = idx == selected_;
-        s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_MAROON : TFT_BLACK);
-        s.setTextColor(TFT_WHITE, sel ? TFT_MAROON : TFT_BLACK);
-        s.drawString(roms_[idx], 12, y, 1);
-      }
+      draw_rows(s);
       s.setTextDatum(TC_DATUM);
       s.setTextColor(TFT_GOLD, TFT_BLACK);
       s.drawString("A: play   B: back", SCREEN_W / 2, 210, 2);
+    }
+
+    static constexpr int kRows = 6;
+
+    // First ROM in the visible window; the list scrolls once the cursor
+    // passes the last row.
+    int list_top() const { return selected_ < kRows ? 0 : selected_ - (kRows - 1); }
+
+    // The visible window of ROM names. Each row's bar overwrites the old
+    // row, so this is safe to call without clearing the screen first.
+    void draw_rows(TFT_eSPI& s) {
+      for (int i = 0; i < kRows && list_top() + i < rom_count_; i++) draw_row(s, list_top() + i);
+    }
+
+    // One ROM name, at its row in the current window.
+    void draw_row(TFT_eSPI& s, int idx) {
+      const int bar_h = 18;
+      int y = 45 + (idx - list_top()) * 28;   // vertical center of this row
+      bool sel = idx == selected_;
+      s.setTextDatum(ML_DATUM);   // middle-left: vertically centers the text in its bar
+      // Also clear the right margin: a long name can run past the bar.
+      s.fillRect(SCREEN_W - 6, y - bar_h / 2, 6, bar_h, TFT_BLACK);
+      s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_MAROON : TFT_BLACK);
+      s.setTextColor(TFT_WHITE, sel ? TFT_MAROON : TFT_BLACK);
+      s.drawString(roms_[idx], 12, y, 1);
     }
 
     /* ---- RUN ---- */

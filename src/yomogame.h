@@ -82,6 +82,8 @@ class SelectScene : public Scene {
       if (dirty_) { draw(ctx); dirty_ = false; }
       battery_.tick(ctx.screen, ctx.power.status(), just_redrew);
 
+      int prev_selected = selected_;
+
       input::ButtonState b = ctx.buttons.get();
       Scene* next = this;
       if (b.A && !prev_.A) {
@@ -89,8 +91,14 @@ class SelectScene : public Scene {
         else if (selected_ == 1) next = new nes::NesScene();
         else                     next = new gb::GbScene();
       }
-      if (b.DOWN && !prev_.DOWN && selected_ < kCount - 1) { selected_++; dirty_ = true; }
-      if (b.UP   && !prev_.UP   && selected_ > 0)          { selected_--; dirty_ = true; }
+      if (b.DOWN && !prev_.DOWN && selected_ < kCount - 1) selected_++;
+      if (b.UP   && !prev_.UP   && selected_ > 0)          selected_--;
+      // Repaint only the two items that changed: a full redraw starts with
+      // fillScreen, which shows as a black flash on every cursor move.
+      if (selected_ != prev_selected) {
+        draw_item(ctx.screen, prev_selected);
+        draw_item(ctx.screen, selected_);
+      }
       prev_ = b;
       return next;
     }
@@ -104,30 +112,35 @@ class SelectScene : public Scene {
     int selected_{0};
     bool dirty_{true};
 
+    // No TFT_eSPI built-in brown is light enough for text on black, so
+    // these are hand-picked rather than named constants.
+    static uint16_t light_brown(TFT_eSPI& s) { return s.color565(200, 140, 90); }
+    static uint16_t dark_brown(TFT_eSPI& s)  { return s.color565(90, 50, 20); }
+
     void draw(Context& ctx) {
       TFT_eSPI& s = ctx.screen;
-      // No TFT_eSPI built-in brown is light enough for text on black, so
-      // these are hand-picked rather than named constants.
-      uint16_t light_brown = s.color565(200, 140, 90);
-      uint16_t dark_brown  = s.color565(90, 50, 20);
-
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(MC_DATUM);
-      s.setTextColor(light_brown, TFT_BLACK);
+      s.setTextColor(light_brown(s), TFT_BLACK);
       s.drawString("SELECT GAME", SCREEN_W / 2, 30, 2);
 
-      const int w = 150, h = 38, x = (SCREEN_W - w) / 2;
-      for (int i = 0; i < kCount; i++) {
-        int y = 62 + i * 48;
-        bool sel = i == selected_;
-        s.drawRect(x, y, w, h, TFT_WHITE);
-        s.fillRect(x + 1, y + 1, w - 2, h - 2, sel ? dark_brown : TFT_BLACK);
-        s.setTextColor(TFT_WHITE, sel ? dark_brown : TFT_BLACK);
-        s.drawString(kNames[i], SCREEN_W / 2, y + h / 2, 2);
-      }
+      for (int i = 0; i < kCount; i++) draw_item(s, i);
 
-      s.setTextColor(light_brown, TFT_BLACK);
+      s.setTextDatum(MC_DATUM);
+      s.setTextColor(light_brown(s), TFT_BLACK);
       s.drawString("UP/DOWN + A", SCREEN_W / 2, 215, 1);
+    }
+
+    void draw_item(TFT_eSPI& s, int i) {
+      const int w = 150, h = 38, x = (SCREEN_W - w) / 2;
+      int y = 62 + i * 48;
+      bool sel = i == selected_;
+      uint16_t bg = sel ? dark_brown(s) : TFT_BLACK;
+      s.drawRect(x, y, w, h, TFT_WHITE);
+      s.fillRect(x + 1, y + 1, w - 2, h - 2, bg);
+      s.setTextDatum(MC_DATUM);
+      s.setTextColor(TFT_WHITE, bg);
+      s.drawString(kNames[i], SCREEN_W / 2, y + h / 2, 2);
     }
 };
 
