@@ -24,6 +24,7 @@
 
 // from the emulator core / bridge
 extern "C" int nofrendo_main(int argc, char* argv[]);
+extern "C" bool mmc_peek(int map_num);
 void nes_bind_buttons(input::Buttons* b);
 
 namespace yomogame {
@@ -68,6 +69,7 @@ class NesScene : public Scene {
     Scene* tick(Context& ctx) override {
       switch (state_) {
         case State::PICK: if (Scene* s = tick_pick(ctx)) return s; break;
+        case State::ERROR: tick_error(ctx); break;
         case State::RUN:  break;   // emulator task owns everything
         case State::DEAD: break;
       }
@@ -98,7 +100,7 @@ class NesScene : public Scene {
     void post_frame() {}   // overlay is drawn inside blit() (DMA ordering)
 
   private:
-    enum class State { PICK, RUN, DEAD };
+    enum class State { PICK, ERROR, RUN, DEAD };
 
     static constexpr int kMaxRoms = 24;
 
@@ -169,7 +171,16 @@ class NesScene : public Scene {
       if (dirty_) { draw_pick(ctx); dirty_ = false; }
 
       input::ButtonState b = ctx.buttons.get();
-      if (b.A && !prev_.A) { start_emu(ctx); prev_ = b; return nullptr; }
+      if (b.A && !prev_.A) {
+        prev_ = b;
+        snprintf(rom_path_, sizeof(rom_path_), "/nes/%s", roms_[selected_]);
+        // Nofrendo just stops on a ROM it can't run, leaving the screen
+        // black, so check the header here and say why instead.
+        char err[48];
+        if (check_rom(err, sizeof(err))) start_emu(ctx);
+        else show_error(ctx, err);
+        return nullptr;
+      }
       if (b.B && !prev_.B) { return make_select_scene(); }
       int prev_selected = selected_, prev_top = list_top();
       if (b.DOWN && !prev_.DOWN && selected_ < rom_count_ - 1) selected_++;
@@ -228,9 +239,49 @@ class NesScene : public Scene {
 
     /* ---- RUN ---- */
 
-    void start_emu(Context& ctx) {
-      snprintf(rom_path_, sizeof(rom_path_), "/nes/%s", roms_[selected_]);
+    // Reads the iNES header of rom_path_ and checks Nofrendo supports its
+    // mapper. On failure, writes the reason to err.
+    bool check_rom(char* err, size_t len) {
+      uint8_t h[16];
+      File f = SD.open(rom_path_);
+      bool ok = f && f.read(h, sizeof(h)) == sizeof(h);
+      if (f) f.close();
+      if (!ok || memcmp(h, "NES\x1a", 4) != 0) {
+        snprintf(err, len, "NOT AN iNES ROM");
+        return false;
+      }
+      // Same rule as nes_rom.c: the high mapper nybble (byte 7) is used
+      // unless bytes 7-15 are the "DiskDude!" junk some old dumps carry.
+      int mapper = h[6] >> 4;
+      if (memcmp(h + 7, "DiskDude!", 9) != 0) mapper |= h[7] & 0xF0;
+      if (!mmc_peek(mapper)) {
+        snprintf(err, len, "MAPPER %d NOT SUPPORTED", mapper);
+        return false;
+      }
+      return true;
+    }
 
+    /* ---- ERROR ---- */
+
+    void show_error(Context& ctx, const char* msg) {
+      TFT_eSPI& s = ctx.screen;
+      s.fillScreen(TFT_BLACK);
+      s.setTextDatum(MC_DATUM);
+      s.setTextColor(TFT_RED, TFT_BLACK);
+      s.drawString(msg, SCREEN_W / 2, SCREEN_H / 2 - 10, 2);
+      s.setTextColor(TFT_GOLD, TFT_BLACK);
+      s.drawString("B: back", SCREEN_W / 2, 210, 2);
+      state_ = State::ERROR;
+    }
+
+    // B goes back to the ROM list.
+    void tick_error(Context& ctx) {
+      input::ButtonState b = ctx.buttons.get();
+      if (b.B && !prev_.B) { dirty_ = true; state_ = State::PICK; }
+      prev_ = b;
+    }
+
+    void start_emu(Context& ctx) {
       audio_ = &ctx.audio;
       audio_ring_ = xStreamBufferCreate(8192, 1);   // ~185ms slack @22050
       ctx.audio.set_source(&NesScene::audio_fill, this);
