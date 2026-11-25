@@ -2284,9 +2284,9 @@
 			(uuid "249dbcad-ae8c-4285-8dff-bd98226fa27a")
 		)
 		(embedded_fonts no)
-		(model "${KICAD10_3DMODEL_DIR}/Connector_USB.3dshapes/USB_C_Receptacle_HRO_TYPE-C-31-M-12.step"
+		(model "${KIPRJMOD}/yomogame.3dshapes/USB-C_SMD-TYPE-C-31-M-12_1.step"
 			(offset
-				(xyz 0 0 0)
+				(xyz 0 1.39 0)
 			)
 			(scale
 				(xyz 1 1 1)
@@ -2931,6 +2931,17 @@
 			(uuid "e7a34c0f-6ed0-425f-8b41-e77ef9697ef0")
 		)
 		(embedded_fonts no)
+		(model "${KIPRJMOD}/yomogame.3dshapes/SW-SMD_SKSGAAE010.step"
+			(offset
+				(xyz 0 0 0)
+			)
+			(scale
+				(xyz 1 1 1)
+			)
+			(rotate
+				(xyz 0 0 0)
+			)
+		)
 	)
 	(footprint "Capacitor_SMD:C_0805_2012Metric"
 		(layer "F.Cu")
@@ -10789,7 +10800,7 @@
 			(uuid "4d007433-cfbb-4891-9c85-e0540fdfaf93")
 		)
 		(embedded_fonts no)
-		(model "/tmp/claude-1000/-home-hidetatz-yomogame/8bfc42dd-db7b-401c-b990-b24e458b95e5/scratchpad/lcsc/lcsc.3dshapes/KEY-TH_4P-L7.3-W4.5-H4.3-LS7.0-P5.0.wrl"
+		(model "${KIPRJMOD}/yomogame.3dshapes/KEY-TH_4P-L7.3-W4.5-H4.3-LS7.0-P5.0.step"
 			(offset
 				(xyz 0 0 0)
 			)
@@ -11330,6 +11341,17 @@
 			(uuid "4fdc7ffd-e9ed-445f-a45d-82450b544262")
 		)
 		(embedded_fonts no)
+		(model "${KIPRJMOD}/yomogame.3dshapes/SW-SMD_SKSGAAE010.step"
+			(offset
+				(xyz 0 0 0)
+			)
+			(scale
+				(xyz 1 1 1)
+			)
+			(rotate
+				(xyz 0 0 0)
+			)
+		)
 	)
 	(footprint "yomogame:SW_Tactile_SKHL_Angled"
 		(layer "F.Cu")
@@ -11766,7 +11788,7 @@
 			(uuid "181037a3-6aa7-41b7-9929-910db6220374")
 		)
 		(embedded_fonts no)
-		(model "/tmp/claude-1000/-home-hidetatz-yomogame/8bfc42dd-db7b-401c-b990-b24e458b95e5/scratchpad/lcsc/lcsc.3dshapes/KEY-TH_4P-L7.3-W4.5-H4.3-LS7.0-P5.0.wrl"
+		(model "${KIPRJMOD}/yomogame.3dshapes/KEY-TH_4P-L7.3-W4.5-H4.3-LS7.0-P5.0.step"
 			(offset
 				(xyz 0 0 0)
 			)
@@ -16716,7 +16738,7 @@
 			(uuid "8cd82eca-6d25-4962-839e-722970bc715c")
 		)
 		(embedded_fonts no)
-		(model "${KICAD10_3DMODEL_DIR}/Package_DFN_QFN.3dshapes/TQFN-16-1EP_3x3mm_P0.5mm_EP1.23x1.23mm.step"
+		(model "${KIPRJMOD}/yomogame.3dshapes/TQFN-16_L3.0-W3.0-P0.50-BL-EP1.5.step"
 			(offset
 				(xyz 0 0 0)
 			)
@@ -16724,7 +16746,7 @@
 				(xyz 1 1 1)
 			)
 			(rotate
-				(xyz 0 0 0)
+				(xyz 0 0 -90)
 			)
 		)
 	)
@@ -18009,7 +18031,7 @@
 			(uuid "ae9d5ff2-83c5-4cd8-b0e2-4bb68f4fba62")
 		)
 		(embedded_fonts no)
-		(model "${KICAD10_3DMODEL_DIR}/Connector_JST.3dshapes/JST_PH_S2B-PH-SM4-TB_1x02-1MP_P2.00mm_Horizontal.step"
+		(model "${KIPRJMOD}/yomogame.3dshapes/CONN-SMD_P2.00_S2B-PH-SM4-TB-LF-SN.step"
 			(offset
 				(xyz 0 0 0)
 			)
@@ -18017,7 +18039,7 @@
 				(xyz 1 1 1)
 			)
 			(rotate
-				(xyz 0 0 0)
+				(xyz 0 0 180)
 			)
 		)
 	)
@@ -19963,7 +19985,7 @@
 			(uuid "b9246133-a075-4e99-97c2-f3ca01b9be75")
 		)
 		(embedded_fonts no)
-		(model "${KICAD10_3DMODEL_DIR}/Connector_JST.3dshapes/JST_PH_S2B-PH-SM4-TB_1x02-1MP_P2.00mm_Horizontal.step"
+		(model "${KIPRJMOD}/yomogame.3dshapes/CONN-SMD_P2.00_S2B-PH-SM4-TB-LF-SN.step"
 			(offset
 				(xyz 0 0 0)
 			)
@@ -19971,7 +19993,7 @@
 				(xyz 1 1 1)
 			)
 			(rotate
-				(xyz 0 0 0)
+				(xyz 0 0 180)
 			)
 		)
 	)

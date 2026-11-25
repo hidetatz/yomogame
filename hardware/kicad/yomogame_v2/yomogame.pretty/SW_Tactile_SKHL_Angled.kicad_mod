@@ -47,7 +47,7 @@
 	(fp_line (start 4.60 -2.41) (end 4.60 5.32) (layer F.CrtYd) (width 0.05))
 	(fp_line (start 4.60 5.32) (end -4.60 5.32) (layer F.CrtYd) (width 0.05))
 	(fp_line (start -4.60 5.32) (end -4.60 -2.41) (layer F.CrtYd) (width 0.05))
-	(model "/tmp/claude-1000/-home-hidetatz-yomogame/8bfc42dd-db7b-401c-b990-b24e458b95e5/scratchpad/lcsc/lcsc.3dshapes/KEY-TH_4P-L7.3-W4.5-H4.3-LS7.0-P5.0.wrl"
+	(model "${KIPRJMOD}/yomogame.3dshapes/KEY-TH_4P-L7.3-W4.5-H4.3-LS7.0-P5.0.step"
 		(offset (xyz 0.000 0.000 0.000))
 		(scale (xyz 1 1 1))
 		(rotate (xyz 0 0 0))
