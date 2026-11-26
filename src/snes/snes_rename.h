@@ -53,9 +53,12 @@
 #define input_reset snes_input_reset
 #define ppu_asyncDrain snes_ppu_asyncDrain
 #define ppu_asyncEnable snes_ppu_asyncEnable
+#define ppu_asyncFramesDone snes_ppu_asyncFramesDone
 #define ppu_asyncGuard snes_ppu_asyncGuard
+#define ppu_asyncGuardCopied snes_ppu_asyncGuardCopied
 #define ppu_asyncGuardRelease snes_ppu_asyncGuardRelease
 #define ppu_asyncMarkFrame snes_ppu_asyncMarkFrame
+#define ppu_asyncStep snes_ppu_asyncStep
 #define ppu_asyncWaitFrame snes_ppu_asyncWaitFrame
 #define ppu_asyncWorker snes_ppu_asyncWorker
 #define ppu_checkOverscan snes_ppu_checkOverscan

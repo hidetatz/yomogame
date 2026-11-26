@@ -476,7 +476,7 @@ class SnesScene : public Scene {
         uint32_t t2 = micros();
 
         int h = 0;
-        const uint16_t* frame = snescore_prev_frame_ready(&h);   // never waits on the render core
+        const uint16_t* frame = snescore_latest_frame(&h);   // the newest drawn frame; never waits
         if (frame && !disp_busy_) {
           disp_src_ = frame;
           disp_h_ = h;
@@ -537,10 +537,15 @@ class SnesScene : public Scene {
     // paces it to real time; when it is slower, each frame's audio is
     // stretched over the time the frame really took (slow motion), so the
     // sound doesn't break up.
+    // The APU runs on core 0 now, a frame or so behind: take every frame of
+    // samples that is ready (usually one), never waiting.
     void push_audio() {
+      while (snescore_samples_ready(audio_stereo_)) push_audio_frame();
+    }
+
+    void push_audio_frame() {
       int16_t* stereo = audio_stereo_;
       int16_t* mono = audio_mono_;
-      snescore_samples(stereo, kSnesSamples);
       uint32_t now = micros();
       uint32_t dt = now - last_frame_us_;
       last_frame_us_ = now;

@@ -839,6 +839,8 @@ void ppu_asyncGuard(Ppu* ppu, const uint16_t* field, uint32_t seq, uint16_t* cop
   a->guardCopied = false;
 }
 
+bool ppu_asyncGuardCopied(Ppu* ppu) { return ppu->async->guardCopied; }
+
 bool ppu_asyncGuardRelease(Ppu* ppu) {
   PpuAsync* a = ppu->async;
   bool copied = a->guardCopied;
@@ -913,11 +915,12 @@ PpuAsync* ppu_asyncEnable(Ppu* ppu) {
   return a;
 }
 
-SNES_HOT void ppu_asyncWorker(PpuAsync* a) {
+// Handles the next queued record, if any; false if there was none.
+SNES_HOT bool ppu_asyncStep(PpuAsync* a) {
   Ppu* sh = a->shadow;
   uint32_t tail = a->tail;
-  for(;;) {
-    while(ppu_ringLoad(&a->head) == tail) {}
+  {
+    if(ppu_ringLoad(&a->head) == tail) return false;
     const uint32_t* r = (const uint32_t*) (a->ring + tail % PPU_RING_BYTES);
     uint32_t type = r[0] & 0xff;
     uint32_t used;
@@ -953,6 +956,11 @@ SNES_HOT void ppu_asyncWorker(PpuAsync* a) {
     tail += used;
     ppu_ringStore(&a->tail, tail);
   }
+  return true;
+}
+
+void ppu_asyncWorker(PpuAsync* a) {
+  for(;;) ppu_asyncStep(a);
 }
 
 SNES_HOT void ppu_runLine(Ppu* ppu, int line) {

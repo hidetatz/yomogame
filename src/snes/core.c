@@ -35,6 +35,10 @@ static FrameRef g_cur, g_prev;
 static uint16_t* g_copyBuf[2];
 static int g_copyNext;
 
+// snescore_latest_frame: the newest drawn frame, held (guarded) until fetched
+static bool g_latestMode;
+static FrameRef g_latest;
+
 static bool g_skip;                // the next frame isn't rendered (snescore_skip_render)
 static uint32_t g_lastRenderedSeq;  // frame marks of the last two rendered frames
 static uint32_t g_prevRenderedSeq;
@@ -44,6 +48,9 @@ void snescore_skip_render(bool skip) { g_skip = skip; }
 bool snescore_render_idle(void) {
   Ppu* ppu = g_snes->ppu;
   if(!ppu->async) return true;
+  // with snescore_latest_frame: one drawn frame at a time, the next only
+  // once the last has been taken (a newer one would supersede it unshown)
+  if(g_latestMode) return !g_latest.valid;
   // at most one rendered frame still being drawn: the render thread always
   // has the next one queued, but never falls further behind
   return (int32_t) (ppu_asyncFramesDone(ppu) - g_prevRenderedSeq) >= 0;
@@ -56,7 +63,7 @@ void snescore_run_frame(void) {
   ppu->skipNext = g_skip;   // taken at the next frame start (ppu_handleFrameStart)
   snes_runFrame(g_snes);
   if(!ppu->async) return;
-  if(g_cur.valid) g_cur.copied = ppu_asyncGuardRelease(ppu);
+  if(!g_latestMode && g_cur.valid) g_cur.copied = ppu_asyncGuardRelease(ppu);
   g_prev = g_cur;
   g_cur.field = ppu_frame(ppu, &g_cur.h);
   g_cur.seq = ppu_asyncMarkFrame(ppu);
@@ -70,7 +77,24 @@ void snescore_run_frame(void) {
   g_copyNext ^= 1;
   if(!*copy) *copy = SNES_ALLOC_SLOW(SNESCORE_W * SNESCORE_H * sizeof(uint16_t));
   g_cur.copy = *copy;
+  if(g_latestMode) {
+    if(g_latest.valid) ppu_asyncGuardRelease(ppu);   // superseded before it was shown
+    g_latest = g_cur;
+  }
   ppu_asyncGuard(ppu, g_cur.field, g_cur.seq, g_cur.copy, g_cur.h);
+}
+
+const uint16_t* snescore_latest_frame(int* h) {
+  Ppu* ppu = g_snes->ppu;
+  if(!ppu->async) return NULL;
+  g_latestMode = true;
+  if(!g_latest.valid) return NULL;
+  bool copied = ppu_asyncGuardCopied(ppu);
+  if(!copied && (int32_t) (ppu_asyncFramesDone(ppu) - g_latest.seq) < 0) return NULL;   // still drawing
+  ppu_asyncGuardRelease(ppu);
+  g_latest.valid = false;
+  *h = g_latest.h;
+  return copied ? g_latest.copy : g_latest.field;
 }
 
 static const uint16_t* prev_frame(int* h, bool wait) {
@@ -119,7 +143,18 @@ int snescore_frame(uint16_t* out) {
   return h;
 }
 
-void snescore_samples(int16_t* out, int frames) { snes_setSamples(g_snes, out, frames); }
+void snescore_samples(int16_t* out, int frames) {
+  if(g_snes->apuAsync && frames == SNES_SAMPLES_PER_FRAME) snes_apuAsyncSamples(g_snes, out, true);
+  else snes_setSamples(g_snes, out, frames);
+}
+
+bool snescore_samples_ready(int16_t* out) {
+  if(!g_snes->apuAsync) {
+    snes_setSamples(g_snes, out, SNES_SAMPLES_PER_FRAME);
+    return true;
+  }
+  return snes_apuAsyncSamples(g_snes, out, false);
+}
 
 uint8_t* snescore_sram(int* size) {
   *size = g_snes->cart->ramSize;
@@ -136,5 +171,16 @@ bool snescore_load_state(const uint8_t* data, int len) {
   return snes_loadState(g_snes, (uint8_t*)data, len);
 }
 
-void* snescore_async_enable(void) { return ppu_asyncEnable(g_snes->ppu); }
-void snescore_async_worker(void* handle) { ppu_asyncWorker((PpuAsync*) handle); }
+void* snescore_async_enable(void) {
+  snes_apuAsyncEnable(g_snes);
+  return ppu_asyncEnable(g_snes->ppu);
+}
+
+// The other core: the APU's commands first (the emulation may be waiting on
+// a port read), then one PPU record at a time.
+void snescore_async_worker(void* handle) {
+  for(;;) {
+    snes_apuAsyncStep(g_snes);
+    ppu_asyncStep((PpuAsync*) handle);
+  }
+}

@@ -9,6 +9,10 @@
 #include "snes_alloc.h"
 
 typedef struct Snes Snes;
+typedef struct SnesApuAsync SnesApuAsync;
+
+// samples per frame the async APU hands out (32040Hz / 60, as the frontends)
+#define SNES_SAMPLES_PER_FRAME 534
 
 #include "cpu.h"
 #include "apu.h"
@@ -44,6 +48,8 @@ struct Snes {
   // detector settled), 0 = unknown. Not saved; cleared by anything that
   // could move it (a full step, IRQ register writes, reset, state load).
   uint16_t plainLimit;
+  // non-NULL: the APU runs on another thread (snes_apuAsyncEnable)
+  SnesApuAsync* apuAsync;
   // nmi / irq
   bool hIrqEnabled;
   bool vIrqEnabled;
@@ -80,6 +86,17 @@ Snes* snes_init(void);
 void snes_free(Snes* snes);
 void snes_reset(Snes* snes, bool hard);
 void snes_buildMemMap(Snes* snes);
+
+// Async APU: the APU is run by whoever calls snes_apuAsyncStep (another
+// core), from commands the emulation posts at exactly the points it would
+// have caught the APU up itself (frame end, port writes, port reads - only
+// the last wait for it), with the master-cycle time; the catch-up arithmetic
+// moves along, so the APU runs the same cycles as before. Each frame's
+// samples (SNES_SAMPLES_PER_FRAME, stereo) come out of a small queue.
+void snes_apuAsyncEnable(Snes* snes);
+bool snes_apuAsyncStep(Snes* snes);   // runs pending commands; true if there were any
+bool snes_apuAsyncSamples(Snes* snes, int16_t* out, bool wait);   // the next frame's samples
+void snes_apuAsyncDrain(Snes* snes);
 // Master cycles since reset. (A line's cycles all advance hPos, so the
 // count is the line's start plus hPos; plain steps then only touch hPos.)
 static inline uint64_t snes_now(const Snes* snes) { return snes->lineBase + snes->hPos; }

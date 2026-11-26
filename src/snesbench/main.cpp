@@ -192,8 +192,12 @@ static void run_window(const Window& w) {
     total += dt;
     if (dt > worst) worst = dt;
     if (shown) vhash = hash_frame(vhash, shown, h);
-    snescore_samples(audio, kAudioPerFrame);
-    ahash = crc32_update(ahash, audio, sizeof(audio));
+    // audio one frame late too: with the APU on core 0, the frame just run
+    // may still be playing out there
+    if (f > w.first) {
+      snescore_samples(audio, kAudioPerFrame);
+      ahash = crc32_update(ahash, audio, sizeof(audio));
+    }
 
     if (shown && (f - w.first) % 10 == 0) {
       screen.setSwapBytes(true);
@@ -207,6 +211,8 @@ static void run_window(const Window& w) {
     int h = snescore_frame(frame);
     vhash = hash_frame(vhash, frame, h);
   }
+  snescore_samples(audio, kAudioPerFrame);   // the last frame's
+  ahash = crc32_update(ahash, audio, sizeof(audio));
 
   double n = w.frames, avg = total / kCyclesPerMs / n;
   auto ms = [&](int b) { return part[b] / kCyclesPerMs / n; };
@@ -221,6 +227,7 @@ static void run_window(const Window& w) {
                 per(SNES_CNT_SLOWREAD), per(SNES_CNT_SLOWWRITE), per(SNES_CNT_FULLSTEP), per(SNES_CNT_SPCOP));
   auto ms0 = [&](int b) { return (prof_acc0[b] - render0[b]) / kCyclesPerMs / n; };
   Serial.printf("   waiting for core0 at frame end: %.2fms\n", wait / kCyclesPerMs / n);
+  Serial.printf("   core0 apu=%.2fms dsp+spc on the render core\n", ms0(SNES_PROF_APU));
   Serial.printf("   core0 render: total=%.2fms bg=%.2fms win=%.2fms comp=%.2fms color=%.2fms\n",
                 ms0(SNES_PROF_PPU) + ms0(SNES_PROF_BG) + ms0(SNES_PROF_WIN) + ms0(SNES_PROF_COMP),
                 ms0(SNES_PROF_BG), ms0(SNES_PROF_WIN), ms0(SNES_PROF_COMP), ms0(SNES_PROF_PPU));

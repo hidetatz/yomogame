@@ -32,8 +32,11 @@ void snescore_set_pad(uint16_t pad);
 void snescore_run_frame(void);
 // Copies the last frame out; returns its visible height (224 or 239).
 int snescore_frame(uint16_t* out /* SNESCORE_W * SNESCORE_H */);
-// Interleaved stereo s16 for the frame just run.
+// Interleaved stereo s16 for the frame just run (with async rendering, the
+// next frame's in order, waiting for it; frames must be 534 then).
 void snescore_samples(int16_t* out, int frames);
+// The next frame's 534 stereo samples if ready, without waiting (async).
+bool snescore_samples_ready(int16_t* out);
 // Battery-backed cart RAM (NULL, size 0 if none), live: read it to save,
 // write it after loading the ROM to restore a save.
 uint8_t* snescore_sram(int* size);
@@ -41,7 +44,7 @@ uint8_t* snescore_sram(int* size);
 int snescore_save_state(uint8_t** out);
 bool snescore_load_state(const uint8_t* data, int len);
 
-// Optional: render PPU lines on another thread. Returns a handle to pass to
+// Optional: render PPU lines, and run the APU, on another thread. Returns a handle to pass to
 // snescore_async_worker on that thread (which never returns), or NULL if the
 // core can't. snescore_frame waits for the frame's lines.
 void* snescore_async_enable(void);
@@ -49,9 +52,10 @@ void snescore_async_worker(void* handle);
 // Frame skipping: the next snescore_run_frame emulates but doesn't render
 // (the emulation itself is unchanged; the frame just isn't drawn, and with
 // async rendering snescore_prev_frame* return nothing for it).
-// snescore_render_idle: the render thread has at most one frame asked of it
-// still to finish (always true without async rendering) - a good time to
-// render the next.
+// snescore_render_idle: a good time to render the next frame (always true
+// without async rendering): the render thread has at most one frame asked
+// of it still to finish, or with snescore_latest_frame, the last drawn
+// frame has been taken.
 // The request takes effect at the next frame start, so a frame is drawn or
 // skipped as a whole; snescore_frame_rendered says whether the frame the
 // last snescore_run_frame ended in is drawn.
@@ -71,6 +75,11 @@ const uint16_t* snescore_prev_frame_ref(int* h);
 // The same without waiting: NULL (and the frame dropped) if it isn't drawn
 // yet - for frame skipping, where the emulation shouldn't wait on drawing.
 const uint16_t* snescore_prev_frame_ready(int* h);
+// For a display that just wants the newest picture: the most recently
+// drawn frame once it is finished (however many frames ago), each at most
+// once, never waiting; NULL if there is none new. Its field is kept from
+// being drawn over until then. Use this or the snescore_prev_frame* calls.
+const uint16_t* snescore_latest_frame(int* h);
 
 #ifdef __cplusplus
 }

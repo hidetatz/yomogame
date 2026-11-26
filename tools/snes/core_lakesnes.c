@@ -71,3 +71,5 @@ void snescore_skip_render(bool skip) { (void) skip; }
 bool snescore_render_idle(void) { return true; }
 bool snescore_frame_rendered(void) { return true; }
 const uint16_t* snescore_prev_frame_ready(int* h) { (void) h; return NULL; }
+bool snescore_samples_ready(int16_t* out) { snes_setSamples(g_snes, out, 534); return true; }
+const uint16_t* snescore_latest_frame(int* h) { (void) h; return NULL; }

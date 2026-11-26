@@ -26,7 +26,10 @@
 static inline int64_t apuDen(Snes* snes) { return snes->palTiming ? APU_DEN_PAL : APU_DEN_NTSC; }
 
 static void snes_runCycle(Snes* snes);
+enum { APU_CMD_CATCHUP = 0, APU_CMD_WRITE = 1, APU_CMD_FRAME = 2 };   // async APU commands
 static void snes_catchupApu(Snes* snes);
+static uint32_t snes_apuPost(Snes* snes, uint32_t type, uint32_t arg);
+static void snes_apuWait(Snes* snes, uint32_t seq);
 static void snes_doAutoJoypad(Snes* snes);
 static uint8_t snes_readReg(Snes* snes, uint16_t adr);
 static void snes_writeReg(Snes* snes, uint16_t adr, uint8_t val);
@@ -35,6 +38,7 @@ static inline int snes_getAccessTime(Snes* snes, uint32_t adr);
 
 Snes* snes_init(void) {
   Snes* snes = SNES_ALLOC_FAST(sizeof(Snes));
+  snes->apuAsync = NULL;
   snes->romMap = SNES_ALLOC_FAST(512 * sizeof(uint8_t*));
   snes->cpu = cpu_init(snes, snes_cpuRead, snes_cpuWrite, snes_cpuIdle);
   snes->apu = apu_init(snes);
@@ -60,6 +64,7 @@ void snes_free(Snes* snes) {
 }
 
 void snes_reset(Snes* snes, bool hard) {
+  snes_apuAsyncDrain(snes);   // the APU thread owns the APU until then
   cpu_reset(snes->cpu, hard);
   apu_reset(snes->apu);
   dma_reset(snes->dma);
@@ -111,6 +116,7 @@ void snes_buildMemMap(Snes* snes) {
 }
 
 void snes_handleState(Snes* snes, StateHandler* sh) {
+  snes_apuAsyncDrain(snes);   // the APU thread owns the APU until then
   // LakeSnes' autoJoyTimer: master cycles left of the auto-joypad read
   uint64_t nowCycles = snes_now(snes);
   uint16_t autoJoyTimer = snes->autoJoyEnd > nowCycles ? (uint16_t) (snes->autoJoyEnd - nowCycles) : 0;
@@ -171,7 +177,9 @@ SNES_HOT void snes_runFrame(Snes* snes) {
     if(started && (snes->inVblank || frame != snes->frames)) break;
     cpu_runOpcode(snes->cpu);
   }
-  snes_catchupApu(snes); // catch up the apu after running
+  // catch up the apu after running (and hand out the frame's samples)
+  if(snes->apuAsync) snes_apuPost(snes, APU_CMD_FRAME, 0);
+  else snes_catchupApu(snes);
 }
 
 // IRQ condition at an hPos where the h-timer doesn't match (constant over a
@@ -275,6 +283,11 @@ SNES_HOT static void snes_runCycle(Snes* snes) {
   snes->irqCondition = condition;
   // handle positional stuff
   if(snes->hPos == 0) {
+    // Async APU: keep it running alongside, every 8 lines, so little is left
+    // to wait for at a port read or frame end. (Extra catch-up points don't
+    // change anything: the APU stops at the first opcode boundary past the
+    // cumulative target either way, and only meets the CPU at the ports.)
+    if(snes->apuAsync && (snes->vPos & 7) == 0) snes_apuPost(snes, APU_CMD_CATCHUP, 0);
     // end of hblank, do most vPos-tests
     bool startingVblank = false;
     if(snes->vPos == 0) {
@@ -341,14 +354,99 @@ SNES_HOT static void snes_runCycle(Snes* snes) {
   }
 }
 
-SNES_HOT static void snes_catchupApu(Snes* snes) {
+// Runs the APU up to master cycle `now` (whole SPC opcodes; the overshoot
+// is carried in apuCatchup).
+SNES_HOT static void snes_apuRunTo(Snes* snes, uint64_t now) {
   int64_t den = apuDen(snes);
-  uint64_t now = snes_now(snes);
   snes->apuCatchup += (int64_t) (now - snes->apuLastCycle) * APU_NUM;
   snes->apuLastCycle = now;
   int catchupCycles = (int) (snes->apuCatchup / den);
   int ranCycles = apu_runCycles(snes->apu, catchupCycles);
   snes->apuCatchup -= (int64_t) ranCycles * den;
+}
+
+SNES_HOT static void snes_catchupApu(Snes* snes) {
+  snes_apuRunTo(snes, snes_now(snes));
+}
+
+// ---------------------------------------------------------------------------
+// Async APU (snes_apuAsyncEnable). One producer (the emulation) posts
+// commands, one consumer (snes_apuAsyncStep) runs them in order.
+// ---------------------------------------------------------------------------
+
+typedef struct { uint64_t when; uint32_t type; uint32_t arg; } ApuCmd;
+#define APU_CMDS 256   // power of two
+#define APU_FIFO 8     // frames of samples
+
+struct SnesApuAsync {
+  ApuCmd cmd[APU_CMDS];
+  uint32_t head;       // posted (producer)
+  uint32_t done;       // completed (consumer)
+  int16_t* fifo;       // APU_FIFO frames x SNES_SAMPLES_PER_FRAME stereo
+  uint32_t fifoHead;   // frames produced (consumer)
+  uint32_t fifoTail;   // frames taken (producer)
+};
+
+static inline uint32_t snes_ld(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void snes_st(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+
+void snes_apuAsyncEnable(Snes* snes) {
+  SnesApuAsync* a = SNES_ALLOC_FAST(sizeof(SnesApuAsync));
+  a->head = a->done = 0;
+  a->fifoHead = a->fifoTail = 0;
+  a->fifo = SNES_ALLOC_SLOW(APU_FIFO * SNES_SAMPLES_PER_FRAME * 2 * sizeof(int16_t));
+  snes->apuAsync = a;
+}
+
+static uint32_t snes_apuPost(Snes* snes, uint32_t type, uint32_t arg) {
+  SnesApuAsync* a = snes->apuAsync;
+  while(a->head - snes_ld(&a->done) >= APU_CMDS) {}
+  ApuCmd* c = &a->cmd[a->head & (APU_CMDS - 1)];
+  c->when = snes_now(snes);
+  c->type = type;
+  c->arg = arg;
+  snes_st(&a->head, a->head + 1);
+  return a->head;
+}
+
+static void snes_apuWait(Snes* snes, uint32_t seq) {
+  while((int32_t) (snes_ld(&snes->apuAsync->done) - seq) < 0) {}
+}
+
+void snes_apuAsyncDrain(Snes* snes) {
+  if(snes->apuAsync) snes_apuWait(snes, snes->apuAsync->head);
+}
+
+SNES_HOT bool snes_apuAsyncStep(Snes* snes) {
+  SnesApuAsync* a = snes->apuAsync;
+  uint32_t done = a->done, head = snes_ld(&a->head);
+  if(done == head) return false;
+  while(done != head) {
+    const ApuCmd* c = &a->cmd[done & (APU_CMDS - 1)];
+    snes_apuRunTo(snes, c->when);
+    if(c->type == APU_CMD_WRITE) {
+      snes->apu->inPorts[c->arg >> 8] = c->arg & 0xff;
+    } else if(c->type == APU_CMD_FRAME) {
+      while(a->fifoHead - snes_ld(&a->fifoTail) >= APU_FIFO) {}   // the frontend is behind
+      dsp_getSamples(snes->apu->dsp, a->fifo + (a->fifoHead % APU_FIFO) * SNES_SAMPLES_PER_FRAME * 2,
+                     SNES_SAMPLES_PER_FRAME);
+      snes_st(&a->fifoHead, a->fifoHead + 1);
+    }
+    done++;
+    snes_st(&a->done, done);
+  }
+  return true;
+}
+
+bool snes_apuAsyncSamples(Snes* snes, int16_t* out, bool wait) {
+  SnesApuAsync* a = snes->apuAsync;
+  while(snes_ld(&a->fifoHead) == a->fifoTail) {
+    if(!wait) return false;
+  }
+  memcpy(out, a->fifo + (a->fifoTail % APU_FIFO) * SNES_SAMPLES_PER_FRAME * 2,
+         SNES_SAMPLES_PER_FRAME * 2 * sizeof(int16_t));
+  snes_st(&a->fifoTail, a->fifoTail + 1);
+  return true;
 }
 
 static void snes_doAutoJoypad(Snes* snes) {
@@ -373,7 +471,9 @@ uint8_t snes_readBBus(Snes* snes, uint8_t adr) {
     return ppu_read(snes->ppu, adr);
   }
   if(adr < 0x80) {
-    snes_catchupApu(snes); // catch up the apu before reading
+    // catch up the apu before reading
+    if(snes->apuAsync) snes_apuWait(snes, snes_apuPost(snes, APU_CMD_CATCHUP, 0));
+    else snes_catchupApu(snes);
     return snes->apu->outPorts[adr & 0x3];
   }
   if(adr == 0x80) {
@@ -390,7 +490,12 @@ void snes_writeBBus(Snes* snes, uint8_t adr, uint8_t val) {
     return;
   }
   if(adr < 0x80) {
-    snes_catchupApu(snes); // catch up the apu before writing
+    // catch up the apu before writing
+    if(snes->apuAsync) {
+      snes_apuPost(snes, APU_CMD_WRITE, ((adr & 0x3) << 8) | val);
+      return;
+    }
+    snes_catchupApu(snes);
     snes->apu->inPorts[adr & 0x3] = val;
     return;
   }
