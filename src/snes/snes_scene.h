@@ -76,7 +76,7 @@ namespace snes {
 // Pick a .sfc/.smc ROM from SD /snes/, then run the SNES core (src/snes):
 // emulation on a core-1 task, PPU lines rendered by a worker on core 0
 // (snescore_async_*), frames shown one frame late (snescore_prev_frame_ref)
-// by a core-0 display task that streams them to the LCD with DMA.
+// by a core-0 display task.
 //
 // Buttons: yomogame has A, B, START, SELECT and the d-pad. A/B are the
 // SNES's B/Y (the face buttons most games lean on: jump and run/attack).
@@ -148,7 +148,6 @@ class SnesScene : public Scene {
     static constexpr int kMaxRoms = 24;
     static constexpr int kNameMax = 256;                 // FAT long names fit whole
     static constexpr int kRows = 6;
-    static constexpr int kChunkRows = 4;                 // LCD DMA chunk (2KB; internal RAM is scarce)
     static constexpr int kSnesSamples = 534;             // per frame at 32040Hz (as tools/snes)
     static constexpr int kOutRate = 22050;               // audio engine rate (mono)
     static constexpr int kNominalOut = kSnesSamples * kOutRate / 32040;   // 367
@@ -184,8 +183,8 @@ class SnesScene : public Scene {
     int disp_h_{0};
     volatile bool disp_busy_{false};
     volatile uint32_t disp_us_{0}, disp_frames_{0};   // for log_perf
+    volatile int disp_lit_{0};
     int shown_h_{0};
-    uint16_t* dma_[2]{nullptr, nullptr};
 
     // audio (buffers in PSRAM: internal RAM is all the emulation's)
     StreamBufferHandle_t audio_ring_{nullptr};
@@ -358,10 +357,6 @@ class SnesScene : public Scene {
       void* worker = snescore_async_enable();
       log_heap("after core");
 
-      for (int i = 0; i < 2; i++) {
-        dma_[i] = (uint16_t*)heap_caps_malloc(kChunkRows * kW * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (!dma_[i]) { show_error(s, "NO DMA MEMORY"); return; }
-      }
       audio_ring_mem_ = (uint8_t*)heap_caps_malloc(kRingBytes + 1, MALLOC_CAP_SPIRAM);
       audio_stereo_ = (int16_t*)heap_caps_malloc(kSnesSamples * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
       audio_mono_ = (int16_t*)heap_caps_malloc(kMaxOut * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -522,7 +517,7 @@ class SnesScene : public Scene {
       Serial.printf("[snes] %.1f ms/frame (%.1f fps): input %.1f emu %.1f render-wait %.1f audio %.1f other %.1f\n",
                     ms, 1000.0f / ms, perf_[0] / 1000.0f / n, perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n,
                     perf_[3] / 1000.0f / n, perf_[4] / 1000.0f / n);
-      if (disp_frames_) Serial.printf("[snes]   display: %u frames shown, %.1f ms each\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_);
+      if (disp_frames_) Serial.printf("[snes]   display: %u frames shown, %.1f ms each, %d non-black pixels in one\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_, disp_lit_);
 #ifdef SNES_AUTOSTART
       Serial.printf("[snes]   stack headroom: emu %u disp %u ppu %u, internal free %u\n",
                     (unsigned)uxTaskGetStackHighWaterMark(emu_task_), (unsigned)uxTaskGetStackHighWaterMark(disp_task_),
@@ -577,48 +572,43 @@ class SnesScene : public Scene {
 
     static void disp_trampoline(void* p) { static_cast<SnesScene*>(p)->disp_loop(); }
 
+    // The LCD is written the way the NES and GB scenes do it (TFT_eSPI's
+    // blocking pushImage from a core-0 task), which is known to show up on
+    // this panel. Both DMA routes tried (TFT_eSPI's, and spi_master alone)
+    // left the panel black here, cause not found yet; DMA would free core 0
+    // during the ~25ms transfer, so it's worth another look.
     void disp_loop() {
       TFT_eSPI& s = *screen_;
-      bool dma = s.initDMA();
-      Serial.printf("[snes] display DMA %s\n", dma ? "on" : "FAILED");
       for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         uint32_t t0 = micros();
 #ifndef SNES_NO_DISPLAY
         push_frame(disp_src_, disp_h_);
+        if (overlay_) overlay_->tick(s, TFT_BLACK);
+#endif
+#ifdef SNES_AUTOSTART
+        if (disp_frames_ == 0) {   // once per log period: is the frame black?
+          int lit = 0;
+          for (int i = 0; i < disp_h_ * kW; i++) lit += disp_src_[i] != 0;
+          disp_lit_ = lit;
+        }
 #endif
         disp_us_ += micros() - t0;
         disp_frames_++;
-        if (overlay_) overlay_->tick(s, TFT_BLACK);
         disp_busy_ = false;
       }
     }
 
-    // RGB565 rows (native byte order) to the LCD (big-endian) through two
-    // internal DMA buffers: one is filled while the other is sent.
+    // RGB565 in native byte order; TFT_eSPI swaps to the panel's big-endian.
     void push_frame(const uint16_t* src, int h) {
       TFT_eSPI& s = *screen_;
       int y0 = (SCREEN_H - h) / 2;
       if (h != shown_h_) {   // 224 <-> 239 lines: clear the bands
-        s.fillRect(kOffX, 0, kW, SCREEN_H, TFT_BLACK);
+        s.fillScreen(TFT_BLACK);
         shown_h_ = h;
       }
-      s.startWrite();
-      s.setAddrWindow(kOffX, y0, kW, h);
-      int b = 0;
-      for (int y = 0; y < h; y += kChunkRows) {
-        int rows = h - y < kChunkRows ? h - y : kChunkRows;
-        const uint16_t* in = src + y * kW;
-        uint16_t* out = dma_[b];
-        for (int i = 0; i < rows * kW; i++) {
-          uint16_t v = in[i];
-          out[i] = (uint16_t)((v << 8) | (v >> 8));
-        }
-        s.pushPixelsDMA(out, rows * kW);   // waits for the previous chunk first
-        b ^= 1;
-      }
-      s.dmaWait();
-      s.endWrite();
+      s.setSwapBytes(true);
+      s.pushImage(kOffX, y0, kW, h, const_cast<uint16_t*>(src));
     }
 };
 
