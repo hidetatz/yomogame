@@ -47,6 +47,7 @@ struct Ppu {
   uint16_t vramReadBuffer;
   // cgram access
   uint16_t cgram[0x100];
+  bool palDirty; // cgram changed since the renderer's palette cache was built
   uint8_t cgramPointer;
   bool cgramSecondWrite;
   uint8_t cgramBuffer;

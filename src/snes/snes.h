@@ -41,6 +41,10 @@ struct Snes {
   // apuLastCycle (LakeSnes kept a double it added to every 2 master cycles)
   int64_t apuCatchup;
   uint64_t apuLastCycle;
+  // snes_runCycles: steps at hPos below this are plain (no event, IRQ edge
+  // detector settled), 0 = unknown. Not saved; cleared by anything that
+  // could move it (a full step, IRQ register writes, reset, state load).
+  uint16_t plainLimit;
   // nmi / irq
   bool hIrqEnabled;
   bool vIrqEnabled;
@@ -64,14 +68,11 @@ struct Snes {
   // misc
   bool fastMem;
   uint8_t openBus;
-  // fast memory map (snes_buildMemMap), indexed by 24-bit address >> 13
-  // (bank, 8KB page). Pages whose every access is a plain WRAM/ROM byte get
-  // a pointer to the page; anything else (I/O, SRAM, open bus) is NULL and
-  // takes the full snes_read/snes_write path.
-  // (allocated apart from this struct: one large block fragments internal RAM)
-  uint8_t** readMap;     // [256 * 8]
-  uint8_t** writeMap;    // [256 * 8], WRAM only
-  uint8_t* accessTime;   // [256 * 8]: 6/8/12, 0x80 = "6 if fastMem else 8", 0 = mixed page
+  // fast memory map (snes_buildMemMap): per 32KB half-bank (24-bit address
+  // >> 15), a pointer to its ROM if every address in it reads plain ROM,
+  // else NULL. WRAM is recognized directly; everything else takes the full
+  // snes_read path.
+  uint8_t* romMap[512];
 };
 
 Snes* snes_init(void);

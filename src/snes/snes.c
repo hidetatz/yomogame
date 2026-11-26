@@ -30,7 +30,7 @@ static void snes_doAutoJoypad(Snes* snes);
 static uint8_t snes_readReg(Snes* snes, uint16_t adr);
 static void snes_writeReg(Snes* snes, uint16_t adr, uint8_t val);
 static uint8_t snes_rread(Snes* snes, uint32_t adr); // wrapped by read, to set open bus
-static int snes_getAccessTime(Snes* snes, uint32_t adr);
+static inline int snes_getAccessTime(Snes* snes, uint32_t adr);
 
 Snes* snes_init(void) {
   Snes* snes = SNES_ALLOC_FAST(sizeof(Snes));
@@ -42,10 +42,6 @@ Snes* snes_init(void) {
   snes->input1 = input_init(snes);
   snes->input2 = input_init(snes);
   snes->palTiming = false;
-  uint8_t* maps = SNES_ALLOC_FAST(256 * 8 * (2 * sizeof(uint8_t*) + 1));
-  snes->readMap = (uint8_t**) maps;
-  snes->writeMap = snes->readMap + 256 * 8;
-  snes->accessTime = (uint8_t*) (snes->writeMap + 256 * 8);
   return snes;
 }
 
@@ -57,7 +53,6 @@ void snes_free(Snes* snes) {
   cart_free(snes->cart);
   input_free(snes->input1);
   input_free(snes->input2);
-  free(snes->readMap);
   free(snes);
 }
 
@@ -78,6 +73,7 @@ void snes_reset(Snes* snes, bool hard) {
   snes->syncCycle = 0;
   snes->apuCatchup = 0;
   snes->apuLastCycle = 0;
+  snes->plainLimit = 0;
   snes->hIrqEnabled = false;
   snes->vIrqEnabled = false;
   snes->nmiEnabled = false;
@@ -101,31 +97,13 @@ void snes_reset(Snes* snes, bool hard) {
 }
 
 void snes_buildMemMap(Snes* snes) {
-  for(int bank = 0; bank < 256; bank++) {
+  for(int half = 0; half < 512; half++) {
+    int bank = half >> 1;
     bool system = bank < 0x40 || (bank >= 0x80 && bank < 0xc0);
-    for(int page = 0; page < 8; page++) {
-      int i = bank * 8 + page;
-      uint16_t adr = page * 0x2000;
-      uint8_t* rd = NULL;
-      uint8_t* wr = NULL;
-      if(bank == 0x7e || bank == 0x7f) {
-        rd = wr = &snes->ram[((bank & 1) << 16) | adr];
-      } else if(system && page == 0) {
-        rd = wr = &snes->ram[adr];
-      } else if(!system || page >= 4) {
-        rd = cart_romPtr(snes->cart, bank, adr);
-      }
-      snes->readMap[i] = rd;
-      snes->writeMap[i] = wr;
-      // as snes_getAccessTime
-      uint8_t t;
-      if(system && page < 4) {
-        t = page == 0 || page == 3 ? 8 : page == 1 ? 6 : 0; // page 2: 4000-41ff 12, 4200-5fff 6
-      } else {
-        t = bank >= 0x80 ? 0x80 : 8;
-      }
-      snes->accessTime[i] = t;
-    }
+    uint16_t adr = (half & 1) ? 0x8000 : 0;
+    // WRAM banks and the system banks' lower halves (WRAM, I/O) never map here
+    bool rom = !(bank == 0x7e || bank == 0x7f) && !(system && adr == 0);
+    snes->romMap[half] = rom ? cart_romPtr(snes->cart, bank, adr) : NULL;
   }
 }
 
@@ -152,6 +130,7 @@ void snes_handleState(Snes* snes, StateHandler* sh) {
   if(!sh->saving) {
     snes->apuCatchup = llround(apuCatchupCycles * (double) apuDen(snes));
     snes->apuLastCycle = snes->cycles;
+    snes->plainLimit = 0;
   }
   sh_handleByteArray(sh, snes->ram, 0x20000);
   // components
@@ -193,10 +172,25 @@ static inline int snes_lastStepPos(Snes* snes) {
   return (snes->vPos == 311 && !snes->ppu->evenFrame && snes->ppu->frameInterlace) ? 1366 : 1362;
 }
 
+// Advances `steps` 2-cycle steps known to be plain.
+static inline void snes_plainSteps(Snes* snes, int steps) {
+  snes->cycles += 2 * steps;
+  snes->hPos += 2 * steps;
+  if(snes->autoJoyTimer > 0) {
+    int need = (snes->autoJoyTimer + 1) / 2;   // steps until it stops at <= 0
+    snes->autoJoyTimer -= 2 * (steps < need ? steps : need);
+  }
+}
+
 SNES_HOT void snes_runCycles(Snes* snes, int cycles) {
   if(snes->hPos + cycles >= 536 && snes->hPos < 536) {
     // if we go past 536, add 40 cycles for dram refersh
     cycles += 40;
+  }
+  // fast path: the whole access lies in the known plain run
+  if(snes->hPos + cycles <= snes->plainLimit) {
+    snes_plainSteps(snes, cycles / 2);
+    return;
   }
   // snes_runCycle does something only at a few hPos values; between them a
   // run of steps just advances the clocks, so take those in one go. The IRQ
@@ -216,6 +210,7 @@ SNES_HOT void snes_runCycles(Snes* snes, int cycles) {
     }
     int steps = 0;
     if(h != 0 && next > h && snes->irqCondition == snes_irqConditionElsewhere(snes)) {
+      snes->plainLimit = next;
       steps = (next - h) / 2;
       int left = (cycles - i + 1) / 2;
       if(steps > left) steps = left;
@@ -225,12 +220,7 @@ SNES_HOT void snes_runCycles(Snes* snes, int cycles) {
       i += 2;
       continue;
     }
-    snes->cycles += 2 * steps;
-    snes->hPos += 2 * steps;
-    if(snes->autoJoyTimer > 0) {
-      int need = (snes->autoJoyTimer + 1) / 2;   // steps until it stops at <= 0
-      snes->autoJoyTimer -= 2 * (steps < need ? steps : need);
-    }
+    snes_plainSteps(snes, steps);
     i += 2 * steps;
   }
 }
@@ -247,6 +237,7 @@ void snes_syncCycles(Snes* snes, bool start, int syncCycles) {
 }
 
 SNES_HOT static void snes_runCycle(Snes* snes) {
+  snes->plainLimit = 0;
   snes->cycles += 2;
   // check for h/v timer irq's
   bool condition = (
@@ -453,6 +444,7 @@ static uint8_t snes_readReg(Snes* snes, uint16_t adr) {
 }
 
 static void snes_writeReg(Snes* snes, uint16_t adr, uint8_t val) {
+  if(adr == 0x4200 || (adr >= 0x4207 && adr <= 0x420a)) snes->plainLimit = 0;
   switch(adr) {
     case 0x4200: {
       snes->autoJoyRead = val & 0x1;
@@ -597,7 +589,7 @@ SNES_HOT void snes_write(Snes* snes, uint32_t adr, uint8_t val) {
   cart_write(snes->cart, bank, adr, val);
 }
 
-static int snes_getAccessTime(Snes* snes, uint32_t adr) {
+static inline int snes_getAccessTime(Snes* snes, uint32_t adr) {
   uint8_t bank = adr >> 16;
   adr &= 0xffff;
   if((bank < 0x40 || (bank >= 0x80 && bank < 0xc0)) && adr < 0x8000) {
@@ -629,35 +621,38 @@ SNES_HOT void snes_cpuIdle(void* mem, bool waiting) {
   snes_runCycles(snes, 6);
 }
 
-static inline int snes_fastAccessTime(Snes* snes, uint32_t adr) {
-  uint8_t t = snes->accessTime[(adr >> 13) & 0x7ff];
-  if(t == 0) return snes_getAccessTime(snes, adr);
-  if(t & 0x80) return snes->fastMem ? 6 : 8;
-  return t;
+// WRAM byte for adr, or NULL: banks 7e/7f, and 0000-1fff of the system
+// banks (00-3f, 80-bf).
+static inline uint8_t* snes_wramPtr(Snes* snes, uint32_t adr) {
+  uint8_t bank = adr >> 16;
+  if((bank & 0xfe) == 0x7e) return &snes->ram[adr & 0x1ffff];
+  if(!(bank & 0x40) && (adr & 0xffff) < 0x2000) return &snes->ram[adr & 0x1fff];
+  return NULL;
 }
 
 SNES_HOT uint8_t snes_cpuRead(void* mem, uint32_t adr) {
   Snes* snes = (Snes*) mem;
-  int cycles = snes_fastAccessTime(snes, adr);
+  int cycles = snes_getAccessTime(snes, adr);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, cycles);
   snes_runCycles(snes, cycles);
-  uint8_t* page = snes->readMap[(adr >> 13) & 0x7ff];
-  if(page) {
-    uint8_t val = page[adr & 0x1fff];
-    snes->openBus = val;
-    return val;
+  uint8_t* p = snes_wramPtr(snes, adr);
+  if(!p) {
+    uint8_t* rom = snes->romMap[(adr >> 15) & 0x1ff];
+    if(!rom) return snes_read(snes, adr);
+    p = &rom[adr & 0x7fff];
   }
-  return snes_read(snes, adr);
+  snes->openBus = *p;
+  return *p;
 }
 
 SNES_HOT void snes_cpuWrite(void* mem, uint32_t adr, uint8_t val) {
   Snes* snes = (Snes*) mem;
-  int cycles = snes_fastAccessTime(snes, adr);
+  int cycles = snes_getAccessTime(snes, adr);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, cycles);
   snes_runCycles(snes, cycles);
-  uint8_t* page = snes->writeMap[(adr >> 13) & 0x7ff];
-  if(page) {
-    page[adr & 0x1fff] = val;
+  uint8_t* p = snes_wramPtr(snes, adr);
+  if(p) {
+    *p = val;
     snes->openBus = val;
     return;
   }

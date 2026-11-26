@@ -20,6 +20,7 @@ static const uint8_t bootRom[0x40] = {
 };
 
 static void apu_cycle(Apu* apu);
+static void apu_catchupTimers(Apu* apu);
 
 Apu* apu_init(Snes* snes) {
   Apu* apu = SNES_ALLOC_FAST(sizeof(Apu));
@@ -43,6 +44,7 @@ void apu_reset(Apu* apu) {
   apu->dspAdr = 0;
   apu->romReadable = true;
   apu->cycles = 0;
+  apu->timerCycles = 0;
   memset(apu->inPorts, 0, sizeof(apu->inPorts));
   memset(apu->outPorts, 0, sizeof(apu->outPorts));
   for(int i = 0; i < 3; i++) {
@@ -55,12 +57,14 @@ void apu_reset(Apu* apu) {
 }
 
 void apu_handleState(Apu* apu, StateHandler* sh) {
+  if(sh->saving) apu_catchupTimers(apu);
   sh_handleBools(sh, &apu->romReadable, NULL);
   sh_handleBytes(sh,
     &apu->dspAdr, &apu->inPorts[0], &apu->inPorts[1], &apu->inPorts[2], &apu->inPorts[3], &apu->inPorts[4],
     &apu->inPorts[5], &apu->outPorts[0], &apu->outPorts[1], &apu->outPorts[2], &apu->outPorts[3], NULL
   );
   sh_handleInts(sh, &apu->cycles, NULL);
+  if(!sh->saving) apu->timerCycles = apu->cycles;
   for(int i = 0; i < 3; i++) {
     sh_handleBools(sh, &apu->timer[i].enabled, NULL);
     sh_handleBytes(sh, &apu->timer[i].cycles, &apu->timer[i].divider, &apu->timer[i].target, &apu->timer[i].counter, NULL);
@@ -82,32 +86,45 @@ SNES_HOT int apu_runCycles(Apu* apu, int wantedCycles) {
   return runCycles;
 }
 
+// The timers only change state every 16/128 cycles and are only observed
+// through registers f1, fa-ff and save states, so instead of stepping them
+// every cycle they are brought up to apu->cycles right before those.
+// Equivalent to LakeSnes' per-cycle loop: each cycle, a timer whose cycle
+// count is 0 reloads (16 for timer 2, else 128) and ticks, then counts down.
+static void apu_catchupTimers(Apu* apu) {
+  uint32_t n = apu->cycles - apu->timerCycles;
+  apu->timerCycles = apu->cycles;
+  if(n == 0) return;
+  for(int i = 0; i < 3; i++) {
+    Timer* t = &apu->timer[i];
+    uint32_t c = t->cycles, period = i == 2 ? 16 : 128;
+    if(n <= c) {
+      t->cycles = c - n;
+      continue;
+    }
+    uint32_t ticks = 1 + (n - c - 1) / period;
+    t->cycles = period - 1 - (n - c - 1) % period;
+    if(!t->enabled) continue;
+    for(uint32_t k = 0; k < ticks; k++) {
+      t->divider++;
+      if(t->divider == t->target) {
+        t->divider = 0;
+        t->counter = (t->counter + 1) & 0xf;
+      }
+    }
+  }
+}
+
 SNES_HOT static void apu_cycle(Apu* apu) {
   if((apu->cycles & 0x1f) == 0) {
     // every 32 cycles
     dsp_cycle(apu->dsp);
   }
-
-  // handle timers
-  for(int i = 0; i < 3; i++) {
-    if(apu->timer[i].cycles == 0) {
-      apu->timer[i].cycles = i == 2 ? 16 : 128;
-      if(apu->timer[i].enabled) {
-        apu->timer[i].divider++;
-        if(apu->timer[i].divider == apu->timer[i].target) {
-          apu->timer[i].divider = 0;
-          apu->timer[i].counter++;
-          apu->timer[i].counter &= 0xf;
-        }
-      }
-    }
-    apu->timer[i].cycles--;
-  }
-
   apu->cycles++;
 }
 
 uint8_t apu_read(Apu* apu, uint16_t adr) {
+  if(adr >= 0xfd && adr <= 0xff) apu_catchupTimers(apu);
   switch(adr) {
     case 0xf0:
     case 0xf1:
@@ -145,6 +162,7 @@ uint8_t apu_read(Apu* apu, uint16_t adr) {
 }
 
 void apu_write(Apu* apu, uint16_t adr, uint8_t val) {
+  if(adr == 0xf1 || (adr >= 0xfa && adr <= 0xfc)) apu_catchupTimers(apu);
   switch(adr) {
     case 0xf0: {
       break; // test register

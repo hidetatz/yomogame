@@ -93,6 +93,7 @@ void ppu_reset(Ppu* ppu) {
   ppu->vramRemapMode = 0;
   ppu->vramReadBuffer = 0;
   memset(ppu->cgram, 0, sizeof(ppu->cgram));
+  ppu->palDirty = true;
   ppu->cgramPointer = 0;
   ppu->cgramSecondWrite = false;
   ppu->cgramBuffer = 0;
@@ -233,6 +234,7 @@ void ppu_handleState(Ppu* ppu, StateHandler* sh) {
   }
   sh_handleWordArray(sh, ppu->vram, 0x8000);
   sh_handleWordArray(sh, ppu->cgram, 0x100);
+  ppu->palDirty = true;
   sh_handleWordArray(sh, ppu->oam, 0x100);
   sh_handleByteArray(sh, ppu->highOam, 0x20);
   sh_handleByteArray(sh, ppu->objPixelBuffer, 256);
@@ -266,39 +268,50 @@ void ppu_handleFrameStart(Ppu* ppu) {
 // ---------------------------------------------------------------------------
 // Line renderer (yomogame). Produces exactly what LakeSnes' per-pixel
 // ppu_handlePixel/ppu_getPixel did for the main screen, but a line at a time:
-//   1. each BG layer is fetched once per line into bgVal/bgPrio (tile by
-//      tile for the common modes; per pixel for OPT / hires / mode 7),
+//   1. each BG layer is fetched once per line into bgLine (tile by tile
+//      for the common modes; per pixel for OPT / hires / mode 7),
 //   2. window masks are built once per line per layer,
-//   3. main and sub screens are composed one layer at a time, keeping per
-//      pixel the entry that comes first in the mode's layer/priority list
-//      (= the first match of the original front-to-back search),
-//   4. color math and brightness run per pixel, straight to RGB565.
+//   3. main and sub screens are composed one layer at a time into keys
+//      (rank, layer, pixel), keeping per pixel the entry that comes first
+//      in the mode's layer/priority list (= the first match of the original
+//      front-to-back search),
+//   4. color math and brightness run per pixel, straight to RGB565 (lines
+//      without math through a cached CGRAM -> RGB565 palette).
 // ---------------------------------------------------------------------------
 
-#define PRIO_ANY 0xff   // mode 7 BG1 ignores the priority it is asked for
+// BG line entries: bits 0-10 the pixel (0 = transparent), bit 12 the tile's
+// priority, bit 13 "matches any priority" (mode 7 BG1).
+#define BGE_PIXEL 0x7ff
+#define BGE_PRIO 0x1000
+#define BGE_ANY 0x2000
 
 // Per-line scratch, shared by the single PPU instance.
-// [variant][layer]: pixel (0 = transparent) and its tile priority bit (or
-// PRIO_ANY), for x = 0-255 at index BG_PAD + x. The pads let whole 8-pixel
-// strips be written at any scroll offset.
+// bgLine[variant][layer]: x = 0-255 at index BG_PAD + x; the pads let whole
+// 8-pixel strips be written at any scroll offset. variant 1 is the sub
+// screen in modes 5/6 (the only case where main and sub sample differently).
 #define BG_PAD 8
-static uint16_t bgVal[2][4][BG_PAD + 256 + BG_PAD];
-static uint8_t bgPrio[2][4][BG_PAD + 256 + BG_PAD];
+static uint16_t bgLine[2][4][BG_PAD + 256 + BG_PAD];
 static bool bgDone[2][4];
 static uint8_t winMask[6][256];      // window state per layer (5 = color window)
 static bool winUsed[6];
-static uint16_t scrPix[2][256];      // composed [main/sub] pixel
-static uint8_t scrLayer[2][256];     // its layer, 5 = backdrop
+// composed [main/sub] screen: rank << 16 | layer << 12 | pixel, smallest wins
+static uint32_t scrKey[2][256];
+#define KEY_NONE 0xffffffffu
+#define KEY_BACKDROP ((0xffu << 16) | (5u << 12))
 
 // brightness (0-15) x 5-bit component -> RGB565 field, as LakeSnes'
 // ((c << 3) | (c >> 2)) * brightness / 15 truncated to 5 or 6 bits.
+static uint8_t lut5[16][32];
+static uint8_t lut6[16][32];
 // planeTab[hFlip][byte]: the byte's 8 bits spread to bit 0 of 8 nibbles,
 // nibble n = screen pixel n of a tile row (bit 7 first unless h-flipped).
 static uint32_t planeTab[2][256];
-
-static uint8_t lut5[16][32];
-static uint8_t lut6[16][32];
 static bool lutReady;
+
+// CGRAM as RGB565 at palBrightness; rebuilt when ppu->palDirty is set
+// (CGRAM written, state loaded, reset) or the brightness changes.
+static uint16_t pal565[256];
+static int palBrightness = -1;
 
 static void ppu_initLuts(void) {
   for(int b = 0; b < 16; b++) {
@@ -320,6 +333,38 @@ static void ppu_initLuts(void) {
   lutReady = true;
 }
 
+static void ppu_updatePalette(Ppu* ppu) {
+  int bri = ppu->brightness & 15;
+  if(!ppu->palDirty && bri == palBrightness) return;
+  const uint8_t* l5 = lut5[bri];
+  const uint8_t* l6 = lut6[bri];
+  for(int i = 0; i < 256; i++) {
+    uint16_t c = ppu->cgram[i];
+    pal565[i] = (l5[c & 0x1f] << 11) | (l6[(c >> 5) & 0x1f] << 5) | l5[(c >> 10) & 0x1f];
+  }
+  palBrightness = bri;
+  ppu->palDirty = false;
+}
+
+// rank[actMode][layer][prio]: position of (layer, prio) in the mode's
+// front-to-back list (0 = frontmost), 0xff if absent. prio is 0/1 for BG
+// (2 = any, for mode 7 BG1), 0-3 for OBJ (layer 4). The first match of the
+// original search is the entry with the lowest rank.
+static uint8_t rankTab[10][5][4];
+static bool rankReady;
+
+static void ppu_initRanks(void) {
+  memset(rankTab, 0xff, sizeof(rankTab));
+  for(int m = 0; m < 10; m++) {
+    for(int i = layerCountPerMode[m] - 1; i >= 0; i--) {
+      int l = layersPerMode[m][i], p = prioritysPerMode[m][i];
+      rankTab[m][l][p] = i;
+      if(l < 4) rankTab[m][l][2] = i;   // frontmost entry of this BG, any priority
+    }
+  }
+  rankReady = true;
+}
+
 SNES_HOT static void ppu_buildWindows(Ppu* ppu) {
   SNES_PROF_IN(SNES_PROF_WIN);
   for(int l = 0; l < 6; l++) {
@@ -332,8 +377,9 @@ SNES_HOT static void ppu_buildWindows(Ppu* ppu) {
 }
 
 // One 8-pixel strip of a non-hires, non-OPT BG layer, for tilemap position
-// (lx, ly) (both already & 0x3ff); writes pixels 0-7 in screen order.
-SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* val, uint8_t* prio) {
+// (lx, ly) (both already & 0x3ff, lx at a strip start); writes entries for
+// screen pixels 0-7 of the strip.
+SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* out) {
   BgLayer* bg = &ppu->bgLayer[layer];
   int tileBits = bg->bigTiles ? 4 : 3;
   int tileHighBit = bg->bigTiles ? 0x200 : 0x100;
@@ -341,7 +387,7 @@ SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* 
   if((lx & tileHighBit) && bg->tilemapWider) tilemapAdr += 0x400;
   if((ly & tileHighBit) && bg->tilemapHigher) tilemapAdr += bg->tilemapWider ? 0x800 : 0x400;
   uint16_t tile = ppu->vram[tilemapAdr & 0x7fff];
-  uint8_t p = (tile >> 13) & 1;
+  uint16_t prioBit = (tile & 0x2000) ? BGE_PRIO : 0;
   int paletteNum = (tile & 0x1c00) >> 10;
   int row = (tile & 0x8000) ? 7 - (ly & 0x7) : (ly & 0x7);
   bool hFlip = tile & 0x4000;
@@ -353,12 +399,11 @@ SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* 
   int bitDepth = bitDepthsPerMode[ppu->mode][layer];
   if(ppu->mode == 0) paletteNum += 8 * layer;
   int base = bg->tileAdr + ((tileNum & 0x3ff) * 4 * bitDepth) + row;
-  int paletteBase = (bitDepth > 4 ? 256 : bitDepth > 2 ? 16 : 4) * paletteNum;
+  int paletteBase = ((bitDepth > 4 ? 256 : bitDepth > 2 ? 16 : 4) * paletteNum) | prioBit;
   // planar -> chunky: 8 pixels x 4 bits in one word per 4 bit planes
   const uint32_t* t = planeTab[hFlip];
   uint16_t pl1 = ppu->vram[base & 0x7fff];
   uint32_t lo = t[pl1 & 0xff] | (t[pl1 >> 8] << 1);
-  uint32_t hi = 0;
   if(bitDepth > 2) {
     uint16_t pl2 = ppu->vram[(base + 8) & 0x7fff];
     lo |= (t[pl2 & 0xff] << 2) | (t[pl2 >> 8] << 3);
@@ -366,22 +411,29 @@ SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* 
   if(bitDepth > 4) {
     uint16_t pl3 = ppu->vram[(base + 16) & 0x7fff];
     uint16_t pl4 = ppu->vram[(base + 24) & 0x7fff];
-    hi = t[pl3 & 0xff] | (t[pl3 >> 8] << 1) | (t[pl4 & 0xff] << 2) | (t[pl4 >> 8] << 3);
+    uint32_t hi = t[pl3 & 0xff] | (t[pl3 >> 8] << 1) | (t[pl4 & 0xff] << 2) | (t[pl4 >> 8] << 3);
+    #pragma GCC unroll 8
+    for(int px = 0; px < 8; px++) {
+      int pixel = ((lo >> (px * 4)) & 0xf) | (((hi >> (px * 4)) & 0xf) << 4);
+      out[px] = pixel == 0 ? 0 : paletteBase + pixel;
+    }
+    return;
+  }
+  if(lo == 0) {
+    memset(out, 0, 8 * sizeof(uint16_t));
+    return;
   }
   #pragma GCC unroll 8
   for(int px = 0; px < 8; px++) {
-    int pixel = ((lo >> (px * 4)) & 0xf) | (((hi >> (px * 4)) & 0xf) << 4);
-    val[px] = pixel == 0 ? 0 : paletteBase + pixel;
-    prio[px] = p;
+    int pixel = (lo >> (px * 4)) & 0xf;
+    out[px] = pixel == 0 ? 0 : paletteBase + pixel;
   }
 }
 
-// Fills bgVal/bgPrio[variant][layer] for line y. variant 1 is the sub screen
-// in modes 5/6 (the only case where main and sub sample differently).
+// Fills bgLine[variant][layer] for line y.
 SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
   SNES_PROF_IN(SNES_PROF_BG);
-  uint16_t* val = bgVal[variant][layer] + BG_PAD;
-  uint8_t* prio = bgPrio[variant][layer] + BG_PAD;
+  uint16_t* out = bgLine[variant][layer] + BG_PAD;
   BgLayer* bg = &ppu->bgLayer[layer];
   bool mosaic = bg->mosaicEnabled && ppu->mosaicSize > 1;
   int mode = ppu->mode;
@@ -391,11 +443,9 @@ SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
       int raw = ppu_getPixelForMode7(ppu, lx, 0, false);   // layer 0: the raw pixel
       if(layer == 1) {
         // EXTBG: bit 7 is the priority
-        val[x] = raw & 0x7f;
-        prio[x] = (raw >> 7) & 1;
+        out[x] = (raw & 0x7f) ? (raw & 0x7f) | ((raw & 0x80) ? BGE_PRIO : 0) : 0;
       } else {
-        val[x] = raw;
-        prio[x] = PRIO_ANY;
+        out[x] = raw ? raw | BGE_ANY : 0;
       }
     }
     SNES_PROF_OUT();
@@ -411,15 +461,11 @@ SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
     int off = lx & 7;
     lx &= ~7;
     for(int x = -off; x < 256; x += 8) {
-      ppu_bgStrip(ppu, layer, lx, sy, val + x, prio + x);
+      ppu_bgStrip(ppu, layer, lx, sy, out + x);
       lx = (lx + 8) & 0x3ff;
     }
     if(mosaic) {
-      for(int x = 0; x < 256; x++) {
-        int src = x - x % ppu->mosaicSize;
-        val[x] = val[src];
-        prio[x] = prio[src];
-      }
+      for(int x = 0; x < 256; x++) out[x] = out[x - x % ppu->mosaicSize];
     }
     SNES_PROF_OUT();
     return;
@@ -443,41 +489,20 @@ SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
     yy += bg->vScroll;
     if(opt) ppu_handleOPT(ppu, layer, &lx, &yy);
     int p;
-    val[x] = ppu_bgFetch(ppu, lx & 0x3ff, yy & 0x3ff, layer, &p);
-    prio[x] = p;
+    int v = ppu_bgFetch(ppu, lx & 0x3ff, yy & 0x3ff, layer, &p);
+    out[x] = v ? v | (p ? BGE_PRIO : 0) : 0;
   }
   SNES_PROF_OUT();
 }
 
-// rank[actMode][layer][prio]: position of (layer, prio) in the mode's
-// front-to-back list (0 = frontmost), 0xff if absent. prio is 0/1 for BG
-// (2 = any, for mode 7 BG1), 0-3 for OBJ (layer 4). The first match of the
-// original search is the entry with the lowest rank.
-static uint8_t rankTab[10][5][4];
-static bool rankReady;
-
-static void ppu_initRanks(void) {
-  memset(rankTab, 0xff, sizeof(rankTab));
-  for(int m = 0; m < 10; m++) {
-    for(int i = layerCountPerMode[m] - 1; i >= 0; i--) {
-      int l = layersPerMode[m][i], p = prioritysPerMode[m][i];
-      rankTab[m][l][p] = i;
-      if(l < 4) rankTab[m][l][2] = i;   // frontmost entry of this BG, any priority
-    }
-  }
-  rankReady = true;
-}
+static inline uint32_t minu32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 // Composes the main (sub = 0) or sub (sub = 1) screen of line y into
-// scrPix/scrLayer[sub]: one pass per layer, keeping the lowest rank.
+// scrKey[sub]: one pass per layer, keeping the smallest key (lowest rank).
 SNES_HOT static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
   SNES_PROF_IN(SNES_PROF_COMP);
-  uint16_t* pix = scrPix[sub];
-  uint8_t* lay = scrLayer[sub];
-  uint8_t zr[256];
-  memset(pix, 0, sizeof(scrPix[0]));
-  memset(lay, 5, sizeof(scrLayer[0]));
-  memset(zr, 0xff, sizeof(zr));
+  uint32_t* key = scrKey[sub];
+  for(int x = 0; x < 256; x++) key[x] = KEY_BACKDROP;
   int variant = sub && (ppu->mode == 5 || ppu->mode == 6) ? 1 : 0;
   for(int curLayer = 0; curLayer < 5; curLayer++) {
     const uint8_t* rank = rankTab[actMode][curLayer];
@@ -486,31 +511,38 @@ SNES_HOT static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
     if(!(sub ? l->subScreenEnabled : l->mainScreenEnabled)) continue;
     bool windowed = sub ? l->subScreenWindowed : l->mainScreenWindowed;
     const uint8_t* mask = windowed && winUsed[curLayer] ? winMask[curLayer] : NULL;
+    // key base per priority index; absent (layer, priority) pairs never win
+    uint32_t kb[4];
+    for(int p = 0; p < 4; p++) {
+      kb[p] = rank[p] == 0xff ? KEY_NONE : ((uint32_t) rank[p] << 16) | ((uint32_t) curLayer << 12);
+    }
     if(curLayer < 4) {
       if(!bgDone[variant][curLayer]) {
         ppu_renderBgLine(ppu, y, curLayer, variant);
         bgDone[variant][curLayer] = true;
       }
-      const uint16_t* val = bgVal[variant][curLayer] + BG_PAD;
-      const uint8_t* prio = bgPrio[variant][curLayer] + BG_PAD;
-      for(int x = 0; x < 256; x++) {
-        if(!val[x] || (mask && mask[x])) continue;
-        uint8_t r = rank[prio[x] == PRIO_ANY ? 2 : prio[x]];
-        if(r < zr[x]) {
-          zr[x] = r;
-          pix[x] = val[x];
-          lay[x] = curLayer;
+      const uint16_t* line = bgLine[variant][curLayer] + BG_PAD;
+      // entry bits 12-13 -> priority index 0 (prio 0), 1 (prio 1), 2/3 (any)
+      uint32_t kbe[4] = {kb[0], kb[1], kb[2], kb[2]};
+      if(mask) {
+        for(int x = 0; x < 256; x++) {
+          uint32_t e = line[x];
+          uint32_t k = (e & BGE_PIXEL) && !mask[x] ? kbe[e >> 12] | (e & BGE_PIXEL) : KEY_NONE;
+          key[x] = minu32(key[x], k);
+        }
+      } else {
+        for(int x = 0; x < 256; x++) {
+          uint32_t e = line[x];
+          uint32_t k = (e & BGE_PIXEL) ? kbe[e >> 12] | (e & BGE_PIXEL) : KEY_NONE;
+          key[x] = minu32(key[x], k);
         }
       }
     } else {
+      const uint8_t* pix = ppu->objPixelBuffer;
+      const uint8_t* prio = ppu->objPriorityBuffer;
       for(int x = 0; x < 256; x++) {
-        if(!ppu->objPixelBuffer[x] || (mask && mask[x])) continue;
-        uint8_t r = rank[ppu->objPriorityBuffer[x]];
-        if(r < zr[x]) {
-          zr[x] = r;
-          pix[x] = ppu->objPixelBuffer[x];
-          lay[x] = 4;
-        }
+        uint32_t k = pix[x] && !(mask && mask[x]) ? kb[prio[x] & 3] | pix[x] : KEY_NONE;
+        key[x] = minu32(key[x], k);
       }
     }
   }
@@ -553,6 +585,10 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
   const uint8_t* colorWin = winUsed[5] ? winMask[5] : NULL;
   const uint8_t* l5 = lut5[ppu->brightness & 15];
   const uint8_t* l6 = lut6[ppu->brightness & 15];
+  const uint32_t* mainKey = scrKey[0];
+  const uint32_t* subKey = scrKey[1];
+  bool direct[6] = {false, false, false, false, false, false};
+  for(int l = 0; l < 4; l++) direct[l] = ppu->directColor && bitDepthsPerMode[actMode][l] == 8;
 
   bool anyMath = ppu->preventMathMode != 3 && (
     ppu->mathEnabled[0] || ppu->mathEnabled[1] || ppu->mathEnabled[2] ||
@@ -560,19 +596,18 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
   );
   if(!anyMath && ppu->clipMode == 0) {
     // no color math or clipping anywhere on this line: palette -> RGB565
-    bool direct = ppu->directColor;
+    ppu_updatePalette(ppu);
+    bool anyDirect = direct[0] || direct[1] || direct[2] || direct[3];
     for(int x = 0; x < 256; x++) {
-      int r, g, b;
-      int layer = scrLayer[0][x];
-      if(direct && layer < 4 && bitDepthsPerMode[actMode][layer] == 8) {
-        ppu_pixelColor(ppu, actMode, scrPix[0][x], layer, &r, &g, &b);
+      uint32_t k = mainKey[x];
+      int layer = (k >> 12) & 0xf;
+      if(anyDirect && direct[layer]) {
+        int r, g, b;
+        ppu_pixelColor(ppu, actMode, k & BGE_PIXEL, layer, &r, &g, &b);
+        out[x] = (l5[r] << 11) | (l6[g] << 5) | l5[b];
       } else {
-        uint16_t color = ppu->cgram[scrPix[0][x] & 0xff];
-        r = color & 0x1f;
-        g = (color >> 5) & 0x1f;
-        b = (color >> 10) & 0x1f;
+        out[x] = pal565[k & 0xff];
       }
-      out[x] = (l5[r] << 11) | (l6[g] << 5) | l5[b];
     }
     return;
   }
@@ -584,17 +619,16 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
     bool prevent = ppu->preventMathMode == 3 || (ppu->preventMathMode == 2 && w) || (ppu->preventMathMode == 1 && !w);
     for(int l = 0; l < 7; l++) mathTab[w][l] = l < 6 && ppu->mathEnabled[l] && !prevent;
   }
-  bool direct[4];
-  for(int l = 0; l < 4; l++) direct[l] = ppu->directColor && bitDepthsPerMode[actMode][l] == 8;
   const bool addSub = ppu->addSubscreen, subtract = ppu->subtractColor, half = ppu->halfColor;
   const int fr = ppu->fixedColorR, fg = ppu->fixedColorG, fb = ppu->fixedColorB;
   const uint16_t* cgram = ppu->cgram;
 
   for(int x = 0; x < 256; x++) {
     int r, g, b, r2 = 0, g2 = 0, b2 = 0;
-    int mainLayer = scrLayer[0][x];
-    int pv = scrPix[0][x];
-    if(mainLayer < 4 && direct[mainLayer]) {
+    uint32_t k = mainKey[x];
+    int mainLayer = (k >> 12) & 0xf;
+    int pv = k & BGE_PIXEL;
+    if(direct[mainLayer]) {
       ppu_pixelColor(ppu, actMode, pv, mainLayer, &r, &g, &b);
     } else {
       uint16_t color = cgram[pv & 0xff];
@@ -612,9 +646,10 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
     int secondLayer = 5; // backdrop
     bool mathEnabled = mathTab[w][mainLayer];
     if((mathEnabled && addSub) || hires) {
-      secondLayer = scrLayer[1][x];
-      int sv = scrPix[1][x];
-      if(secondLayer < 4 && direct[secondLayer]) {
+      uint32_t sk = subKey[x];
+      secondLayer = (sk >> 12) & 0xf;
+      int sv = sk & BGE_PIXEL;
+      if(direct[secondLayer]) {
         ppu_pixelColor(ppu, actMode, sv, secondLayer, &r2, &g2, &b2);
       } else {
         uint16_t color = cgram[sv & 0xff];
@@ -1225,6 +1260,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
         ppu->cgramBuffer = val;
       } else {
         ppu->cgram[ppu->cgramPointer++] = (val << 8) | ppu->cgramBuffer;
+        ppu->palDirty = true;
       }
       ppu->cgramSecondWrite = !ppu->cgramSecondWrite;
       break;
