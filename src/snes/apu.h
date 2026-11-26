@@ -31,8 +31,9 @@ struct Apu {
   uint8_t inPorts[6]; // includes 2 bytes of ram
   uint8_t outPorts[4];
   Timer timer[3];
-  // big arrays last: keeps the hot fields above at small offsets (cheap loads)
-  uint8_t ram[0x10000];
+  // ARAM, allocated apart (SNES_ALLOC_FAST): on the device it has to share the
+  // largest internal block with WRAM, and smaller pieces pack better
+  uint8_t* ram;
 };
 
 Apu* apu_init(Snes* snes);

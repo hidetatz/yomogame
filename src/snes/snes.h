@@ -71,7 +71,7 @@ struct Snes {
   // >> 15), a pointer to its ROM if every address in it reads plain ROM,
   // else NULL. WRAM is recognized directly; everything else takes the full
   // snes_read path.
-  uint8_t* romMap[512];
+  uint8_t** romMap;   // [512], allocated apart: WRAM + ARAM just fit the device's largest block
   // big arrays last: keeps the hot fields above at small offsets (cheap loads)
   uint8_t ram[0x20000];
 };
@@ -102,9 +102,10 @@ void snes_runSpcCycle(Snes* snes);
 // snes_other.c functions:
 
 bool snes_loadRom(Snes* snes, const uint8_t* data, int length);
-// As snes_loadRom, but takes ownership of `data` (from SNES_ALLOC_SLOW):
-// a headerless power-of-two dump becomes the cart ROM without a copy (a 4MB
-// game would otherwise need 12MB); anything else is loaded by copy and freed.
+// As snes_loadRom, but takes ownership of `data` (from SNES_ALLOC_SLOW) and
+// works on it in place (a 4MB game would otherwise need 12MB): the copier
+// header is dropped and the size mirrored up to a power of two in that
+// buffer, which then becomes the cart ROM. Freed on failure.
 bool snes_loadRomOwned(Snes* snes, uint8_t* data, int length);
 void snes_setButtonState(Snes* snes, int player, int button, bool pressed);
 void snes_setSamples(Snes* snes, int16_t* sampleData, int samplesPerFrame);

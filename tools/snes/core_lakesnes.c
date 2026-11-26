@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "snescore.h"
+#include "../../src/snes/snescore.h"
 #include "lakesnes/snes.h"
 #include "lakesnes/ppu.h"
 
@@ -66,3 +66,4 @@ void* snescore_async_enable(void) { return NULL; }
 void snescore_async_worker(void* handle) { (void) handle; }
 int snescore_prev_frame(uint16_t* out) { (void) out; return 0; }
 const uint16_t* snescore_prev_frame_ref(int* h) { (void) h; return NULL; }
+uint8_t* snescore_sram(int* size) { *size = g_snes->cart->ramSize; return g_snes->cart->ram; }

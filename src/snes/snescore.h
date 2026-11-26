@@ -34,6 +34,9 @@ void snescore_run_frame(void);
 int snescore_frame(uint16_t* out /* SNESCORE_W * SNESCORE_H */);
 // Interleaved stereo s16 for the frame just run.
 void snescore_samples(int16_t* out, int frames);
+// Battery-backed cart RAM (NULL, size 0 if none), live: read it to save,
+// write it after loading the ROM to restore a save.
+uint8_t* snescore_sram(int* size);
 // Save state: returns its size and a malloc'd buffer in *out (caller frees).
 int snescore_save_state(uint8_t** out);
 bool snescore_load_state(const uint8_t* data, int len);

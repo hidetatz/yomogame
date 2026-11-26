@@ -122,31 +122,66 @@ bool snes_loadRom(Snes* snes, const uint8_t* data, int length) {
 }
 
 bool snes_loadRomOwned(Snes* snes, uint8_t* data, int length) {
-  if(length >= 0x8000 && (length & (length - 1)) == 0) {
-    CartHeader headers[3];
-    memset(headers, 0, sizeof(headers));
-    for(int i = 0; i < 3; i++) headers[i].score = -50;
-    readHeader(data, length, 0x7fc0, &headers[0]); // lorom
-    if(length >= 0x10000) readHeader(data, length, 0xffc0, &headers[2]); // hirom
-    int used = headers[2].score > headers[0].score ? 2 : 0;
-    if(headers[used].cartType >= 1 && headers[used].cartType <= 3) {
-      Cart* cart = snes->cart;
-      int ramSize = headers[used].chips > 0 ? headers[used].ramSize : 0;
-      free(cart->rom);
-      free(cart->ram);
-      cart->type = headers[used].cartType;
-      cart->rom = data;
-      cart->romSize = length;
-      cart->ram = ramSize > 0 ? calloc(1, ramSize) : NULL;
-      cart->ramSize = ramSize;
-      snes_reset(snes, true);
-      snes->palTiming = headers[used].pal;
-      return true;
+  // Same header detection, copier-header handling and power-of-two mirroring
+  // as snes_loadRom, done in place on `data` instead of on copies.
+  if(length < 0x8000) {
+    free(data);
+    return false;
+  }
+  CartHeader headers[6];
+  memset(headers, 0, sizeof(headers));
+  for(int i = 0; i < 6; i++) headers[i].score = -50;
+  readHeader(data, length, 0x7fc0, &headers[0]); // lorom
+  if(length >= 0x8200) readHeader(data, length, 0x81c0, &headers[1]); // lorom + header
+  if(length >= 0x10000) readHeader(data, length, 0xffc0, &headers[2]); // hirom
+  if(length >= 0x10200) readHeader(data, length, 0x101c0, &headers[3]); // hirom + header
+  if(length >= 0x410000) readHeader(data, length, 0x40ffc0, &headers[4]); // exhirom
+  if(length >= 0x410200) readHeader(data, length, 0x4101c0, &headers[5]); // exhirom + header
+  int max = 0, used = 0;
+  for(int i = 5; i >= 0; i--) {
+    if(headers[i].score > max) {
+      max = headers[i].score;
+      used = i;
     }
   }
-  bool ok = snes_loadRom(snes, data, length);
-  free(data);
-  return ok;
+  if(headers[used].cartType > 3) {
+    free(data);
+    return false;
+  }
+  if(used & 1) {
+    memmove(data, data + 0x200, length - 0x200);
+    length -= 0x200;
+  }
+  int newLength = 0x8000;
+  while(length > newLength) newLength *= 2;
+  if(newLength != length) {
+    uint8_t* grown = SNES_REALLOC_SLOW(data, newLength);
+    if(!grown) {
+      free(data);
+      return false;
+    }
+    data = grown;
+    int test = 1;
+    while(length != newLength) {
+      if(length & test) {
+        memcpy(data + length, data + length - test, test);
+        length += test;
+      }
+      test *= 2;
+    }
+  }
+  Cart* cart = snes->cart;
+  int ramSize = headers[used].chips > 0 ? headers[used].ramSize : 0;
+  free(cart->rom);
+  free(cart->ram);
+  cart->type = headers[used].cartType;
+  cart->rom = data;
+  cart->romSize = length;
+  cart->ram = ramSize > 0 ? calloc(1, ramSize) : NULL;
+  cart->ramSize = ramSize;
+  snes_reset(snes, true);
+  snes->palTiming = headers[used].pal;
+  return true;
 }
 
 void snes_setButtonState(Snes* snes, int player, int button, bool pressed) {

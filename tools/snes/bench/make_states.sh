@@ -8,8 +8,8 @@ set -eu
 cd "$(dirname "$0")/.."
 REF=build/snesrun-ref
 mkdir -p bench/states
-grep -v -E '^\s*(#|$)' bench/windows.txt | while read -r name first frames; do
-  line=$(grep -E "^$name " bench/games.txt)
+grep -v -E '^\s*(#|$)' bench/windows.txt | while read -r name scenario first frames; do
+  line=$(grep -E "^$scenario " bench/games.txt)
   rom="roms/$(echo "$line" | awk '{print $2}' | tr _ ' ')"
   input=$(echo "$line" | awk '{print $3}')
   "$REF" "$rom" -i "$input" -n "$((first + 1))" -s "$first:bench/states/$name.lss" >/dev/null 2>&1

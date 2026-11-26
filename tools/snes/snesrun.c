@@ -3,7 +3,8 @@
 //   snesrun ROM [options]
 //     -n N            frames to run (default 600)
 //     -i FILE         input script (see below)
-//     -c FILE         write "frame crc32" per frame (video) to FILE
+//     -c FILE         write "frame crc32 ms" per frame (video CRC, emulation
+//                     time) to FILE
 //     -a FILE         write audio as raw s16le stereo 32040 Hz to FILE
 //     -p F:FILE.png   save frame F as PNG (repeatable)
 //     -s F:FILE       save state just before frame F runs
@@ -33,7 +34,7 @@
 #include <time.h>
 #include <pthread.h>
 
-#include "snescore.h"
+#include "../../src/snes/snescore.h"
 
 #define AUDIO_PER_FRAME 534   // 32040 Hz / 60 (NTSC), close enough for logging
 
@@ -152,10 +153,10 @@ typedef struct { int frame; const char* path; } Snap;
 
 // Folds one output frame into the video hash, CRC log and snapshots.
 static void video_frame(int f, const uint16_t* frame, int h, uint32_t* vhash, FILE* crc_f,
-                        const Snap* snaps, int nsnaps) {
+                        const Snap* snaps, int nsnaps, double ms) {
   uint32_t crc = crc32_update(0, frame, SNESCORE_W * SNESCORE_H * sizeof(uint16_t));
   *vhash = crc32_update(*vhash, &crc, sizeof(crc));
-  if (crc_f) fprintf(crc_f, "%d %08x\n", f, crc);
+  if (crc_f) fprintf(crc_f, "%d %08x %.3f\n", f, crc, ms);
   for (int s = 0; s < nsnaps; s++) {
     if (snaps[s].frame == f && !write_png(snaps[s].path, frame, SNESCORE_W, h))
       fprintf(stderr, "failed to write %s\n", snaps[s].path);
@@ -255,6 +256,7 @@ int main(int argc, char** argv) {
   static int16_t audio[AUDIO_PER_FRAME * 2];
 
   uint32_t vhash = 0, ahash = 0;
+  double prev_dt = 0;
   double total = 0, worst = 0;
   int ev = 0;
   uint16_t pad = 0;
@@ -277,10 +279,11 @@ int main(int argc, char** argv) {
 
     if (!pipelined) {
       int h = snescore_frame(frame);
-      video_frame(f, frame, h, &vhash, crc_f, snaps, nsnaps);
+      video_frame(f, frame, h, &vhash, crc_f, snaps, nsnaps, dt);
     } else {
       int h = snescore_prev_frame(frame);
-      if (h) video_frame(f - 1, frame, h, &vhash, crc_f, snaps, nsnaps);
+      if (h) video_frame(f - 1, frame, h, &vhash, crc_f, snaps, nsnaps, prev_dt);
+      prev_dt = dt;
     }
     snescore_samples(audio, AUDIO_PER_FRAME);
     ahash = crc32_update(ahash, audio, sizeof(audio));
@@ -288,7 +291,7 @@ int main(int argc, char** argv) {
   }
   if (pipelined && frames > 0) {
     int h = snescore_frame(frame);   // the last one
-    video_frame(first + frames - 1, frame, h, &vhash, crc_f, snaps, nsnaps);
+    video_frame(first + frames - 1, frame, h, &vhash, crc_f, snaps, nsnaps, prev_dt);
   }
   if (crc_f) fclose(crc_f);
   if (audio_f) fclose(audio_f);

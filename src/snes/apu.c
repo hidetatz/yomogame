@@ -25,6 +25,7 @@ static void apu_catchupTimers(Apu* apu);
 Apu* apu_init(Snes* snes) {
   Apu* apu = SNES_ALLOC_FAST(sizeof(Apu));
   apu->snes = snes;
+  apu->ram = SNES_ALLOC_FAST(0x10000);
   apu->spc = spc_init(apu, apu_spcRead, apu_spcWrite, apu_spcIdle);
   apu->dsp = dsp_init(apu);
   return apu;
@@ -33,6 +34,7 @@ Apu* apu_init(Snes* snes) {
 void apu_free(Apu* apu) {
   spc_free(apu->spc);
   dsp_free(apu->dsp);
+  free(apu->ram);
   free(apu);
 }
 
@@ -40,7 +42,7 @@ void apu_reset(Apu* apu) {
   // TODO: hard reset for apu
   spc_reset(apu->spc, true);
   dsp_reset(apu->dsp);
-  memset(apu->ram, 0, sizeof(apu->ram));
+  memset(apu->ram, 0, 0x10000);
   apu->dspAdr = 0;
   apu->romReadable = true;
   apu->cycles = 0;

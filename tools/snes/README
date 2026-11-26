@@ -1,13 +1,15 @@
 SNES on yomogame: host-side tools
 =================================
 
-The goal is an SNES core for the ESP32-S3 (src/snes/, not yet written). This
-directory is the measuring stick it is developed against, on the PC.
+The SNES core for the ESP32-S3 lives in src/snes/ (forked from LakeSnes and
+kept bit-exact with it). This directory is the measuring stick it is
+developed against, on the PC.
 
 lakesnes/       LakeSnes (https://github.com/angelo-wf/LakeSnes, MIT, commit
                 9db90b8), copied unmodified. Reference only; never built for
                 the device.
-snescore.h      The interface the runner drives. Each core implements it, so
+../../src/snes/snescore.h
+                The interface the runner drives. Each core implements it, so
                 they can be swapped at link time and compared frame by frame.
 core_lakesnes.c snescore.h on top of LakeSnes.
 snesrun.c       Headless runner (see the header comment for options):
@@ -18,8 +20,12 @@ tests/          Test-ROM suite. fetch_testroms.sh pulls PeterLemon's SNES
                 upstream has no license). golden.txt holds the reference
                 hashes.
 
-    make                build/snesrun-ref
-    make check          run the suite, compare with tests/golden.txt
+    make                build/snesrun-ref (LakeSnes), build/snesrun (src/snes)
+    make check          run the suite with src/snes, compare with tests/golden.txt
+    make bench          the game scenarios (your ROMs), compare with bench/golden.txt
+    make windows        the device benchmark windows from their save states
+    make check-threaded the three above with PPU lines on a second thread,
+                        frames fetched pipelined (as on the device)
     build/snesrun-ref roms/peterlemon/HelloWorld/HelloWorld.sfc -n 300 -p 299:out/hello.png
 
 Game ROMs for benchmarking are your own dumps; keep them in roms/ (ignored).

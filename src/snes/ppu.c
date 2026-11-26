@@ -75,12 +75,19 @@ static uint16_t ppu_getVramRemap(Ppu* ppu);
 
 static void ppu_asyncSync(Ppu* ppu);
 static void ppu_asyncGuardFlush(Ppu* ppu);
+typedef struct RenderScratch RenderScratch;
+static RenderScratch* g_rs;
+static void ppu_scratchAlloc(void);
 static void ppu_asyncBeforeClear(Ppu* ppu);
 static void ppu_asyncPushWrite(Ppu* ppu, int type, int index, uint16_t value);
 
 Ppu* ppu_init(Snes* snes) {
-  Ppu* ppu = SNES_ALLOC_FAST(sizeof(Ppu));
+  // SLOW: next to WRAM and ARAM there is no internal RAM left for VRAM on
+  // the device, and the line renderer (the main VRAM reader) works on its
+  // own copy anyway when it runs on the other core (ppu_asyncEnable)
+  Ppu* ppu = SNES_ALLOC_SLOW(sizeof(Ppu));
   ppu->snes = snes;
+  ppu_scratchAlloc();
   ppu->async = NULL;
   for(int i = 0; i < 2; i++) ppu->field[i] = SNES_ALLOC_SLOW(256 * 239 * sizeof(uint16_t));
   return ppu;
@@ -300,31 +307,52 @@ void ppu_handleFrameStart(Ppu* ppu) {
 // 8-pixel strips be written at any scroll offset. variant 1 is the sub
 // screen in modes 5/6 (the only case where main and sub sample differently).
 #define BG_PAD 8
-static uint16_t bgLine[2][4][BG_PAD + 256 + BG_PAD];
-static bool bgDone[2][4];
-static uint8_t winMask[6][256];      // window state per layer (5 = color window)
-static bool winUsed[6];
 // composed [main/sub] screen: rank << 16 | layer << 12 | pixel, smallest wins
-static uint32_t scrKey[2][256];
 #define KEY_NONE 0xffffffffu
 #define KEY_BACKDROP ((0xffu << 16) | (5u << 12))
 
+// The renderer's tables and per-line scratch (~13KB), allocated on first
+// use (SNES_ALLOC_FAST) rather than static, so it takes internal RAM only
+// when an SNES game runs. Used by one thread: the one rendering lines.
+struct RenderScratch {
+  uint16_t bgLine[2][4][BG_PAD + 256 + BG_PAD];
+  bool bgDone[2][4];
+  uint8_t winMask[6][256] __attribute__((aligned(4)));   // window state per layer (5 = color window)
+  uint8_t winIn[2][256] __attribute__((aligned(4)));     // inside window 1 / 2 (0 or 1)
+  bool winUsed[6];
+  uint32_t scrKey[2][256];
+  uint8_t lut5[16][32];
+  uint8_t lut6[16][32];
+  uint32_t planeTab[2][256];
+  uint16_t pal565[256];
+  uint32_t pal10[256];
+  uint8_t rankTab[10][5][4];
+};
+#define bgLine (g_rs->bgLine)
+#define bgDone (g_rs->bgDone)
+#define winMask (g_rs->winMask)
+#define winIn (g_rs->winIn)
+#define winUsed (g_rs->winUsed)
+#define scrKey (g_rs->scrKey)
+#define lut5 (g_rs->lut5)
+#define lut6 (g_rs->lut6)
+#define planeTab (g_rs->planeTab)
+#define pal565 (g_rs->pal565)
+#define pal10 (g_rs->pal10)
+#define rankTab (g_rs->rankTab)
+
+
 // brightness (0-15) x 5-bit component -> RGB565 field, as LakeSnes'
 // ((c << 3) | (c >> 2)) * brightness / 15 truncated to 5 or 6 bits.
-static uint8_t lut5[16][32];
-static uint8_t lut6[16][32];
 // planeTab[hFlip][byte]: the byte's 8 bits spread to bit 0 of 8 nibbles,
 // nibble n = screen pixel n of a tile row (bit 7 first unless h-flipped).
-static uint32_t planeTab[2][256];
 static bool lutReady;
 
 // CGRAM as RGB565 at palBrightness; rebuilt when ppu->palDirty is set
 // (CGRAM written, state loaded, reset) or the brightness changes.
-static uint16_t pal565[256];
 static int palBrightness = -1;
 // CGRAM unpacked to r | g << 10 | b << 20 (color math works on all three
 // channels at once in these 10-bit fields), built alongside pal565.
-static uint32_t pal10[256];
 #define F10_LOW5 0x01f07c1fu   // bits 0-4 of each field
 #define F10_BIT5 0x02008020u   // bit 5 of each field
 #define F10_32 F10_BIT5        // 32 in each field
@@ -333,7 +361,12 @@ static inline uint32_t ppu_pack10(int r, int g, int b) {
   return (uint32_t) r | ((uint32_t) g << 10) | ((uint32_t) b << 20);
 }
 
+static void ppu_scratchAlloc(void) {
+  if(!g_rs) g_rs = SNES_ALLOC_FAST(sizeof(RenderScratch));
+}
+
 static void ppu_initLuts(void) {
+  ppu_scratchAlloc();
   for(int b = 0; b < 16; b++) {
     for(int c = 0; c < 32; c++) {
       int v = ((c << 3) | (c >> 2)) * b / 15;
@@ -371,10 +404,10 @@ static void ppu_updatePalette(Ppu* ppu) {
 // front-to-back list (0 = frontmost), 0xff if absent. prio is 0/1 for BG
 // (2 = any, for mode 7 BG1), 0-3 for OBJ (layer 4). The first match of the
 // original search is the entry with the lowest rank.
-static uint8_t rankTab[10][5][4];
 static bool rankReady;
 
 static void ppu_initRanks(void) {
+  ppu_scratchAlloc();
   memset(rankTab, 0xff, sizeof(rankTab));
   for(int m = 0; m < 10; m++) {
     for(int i = layerCountPerMode[m] - 1; i >= 0; i--) {
@@ -386,13 +419,45 @@ static void ppu_initRanks(void) {
   rankReady = true;
 }
 
+// Window masks for line, as ppu_getWindowState per pixel but a word (4
+// pixels) at a time: each window's inside span once, then per layer the
+// inversions and the mask logic.
 SNES_HOT static void ppu_buildWindows(Ppu* ppu) {
   SNES_PROF_IN(SNES_PROF_WIN);
+  bool need1 = false, need2 = false;
   for(int l = 0; l < 6; l++) {
     WindowLayer* w = &ppu->windowLayer[l];
     winUsed[l] = w->window1enabled || w->window2enabled;
+    need1 |= w->window1enabled;
+    need2 |= w->window2enabled;
+  }
+  if(need1) {
+    memset(winIn[0], 0, 256);
+    if(ppu->window1left <= ppu->window1right) memset(winIn[0] + ppu->window1left, 1, ppu->window1right - ppu->window1left + 1);
+  }
+  if(need2) {
+    memset(winIn[1], 0, 256);
+    if(ppu->window2left <= ppu->window2right) memset(winIn[1] + ppu->window2left, 1, ppu->window2right - ppu->window2left + 1);
+  }
+  const uint32_t* in1 = (const uint32_t*) winIn[0];
+  const uint32_t* in2 = (const uint32_t*) winIn[1];
+  for(int l = 0; l < 6; l++) {
     if(!winUsed[l]) continue;
-    for(int x = 0; x < 256; x++) winMask[l][x] = ppu_getWindowState(ppu, l, x);
+    WindowLayer* w = &ppu->windowLayer[l];
+    uint32_t* out = (uint32_t*) winMask[l];
+    uint32_t i1 = w->window1inversed ? 0x01010101u : 0, i2 = w->window2inversed ? 0x01010101u : 0;
+    if(!w->window2enabled) {
+      for(int k = 0; k < 64; k++) out[k] = in1[k] ^ i1;
+    } else if(!w->window1enabled) {
+      for(int k = 0; k < 64; k++) out[k] = in2[k] ^ i2;
+    } else {
+      switch(w->maskLogic) {
+        case 0: for(int k = 0; k < 64; k++) out[k] = (in1[k] ^ i1) | (in2[k] ^ i2); break;
+        case 1: for(int k = 0; k < 64; k++) out[k] = (in1[k] ^ i1) & (in2[k] ^ i2); break;
+        case 2: for(int k = 0; k < 64; k++) out[k] = (in1[k] ^ i1) ^ (in2[k] ^ i2); break;
+        default: for(int k = 0; k < 64; k++) out[k] = (in1[k] ^ i1) ^ (in2[k] ^ i2) ^ 0x01010101u; break;
+      }
+    }
   }
   SNES_PROF_OUT();
 }

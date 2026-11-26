@@ -25,7 +25,7 @@
 #define EMBED(sym) \
   extern const uint8_t _binary_tools_snes_bench_##sym##_start[]; \
   extern const uint8_t _binary_tools_snes_bench_##sym##_end[];
-EMBED(states_smw_lss) EMBED(states_cmm_lss) EMBED(states_sdk_lss)
+EMBED(states_smw_lss) EMBED(states_cmm_lss) EMBED(states_sdk_lss) EMBED(states_smwt_lss)
 EMBED(smw_txt) EMBED(cmm_txt) EMBED(sdk_txt)
 #define BLOB(sym) _binary_tools_snes_bench_##sym##_start, _binary_tools_snes_bench_##sym##_end
 
@@ -41,6 +41,7 @@ static const Window kWindows[] = {
   {"smw", "/snes/Super Mario World.sfc", 2080, 120, BLOB(states_smw_lss), BLOB(smw_txt)},
   {"cmm", "/snes/Chou Makai Mura.sfc", 4700, 120, BLOB(states_cmm_lss), BLOB(cmm_txt)},
   {"sdk", "/snes/Super Donkey Kong.sfc", 3180, 120, BLOB(states_sdk_lss), BLOB(sdk_txt)},
+  {"smwt", "/snes/Super Mario World.sfc", 600, 120, BLOB(states_smwt_lss), BLOB(smw_txt)},
 };
 
 static constexpr double kCyclesPerMs = 240000.0;
@@ -77,6 +78,9 @@ extern "C" void* snes_alloc_fast(size_t n) {
   }
   Serial.printf("   note: %u bytes fell back to PSRAM\n", (unsigned)n);
   return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+extern "C" void* snes_realloc_slow(void* p, size_t n) {
+  return heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 extern "C" void* snes_alloc_slow(size_t n) {
   return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);

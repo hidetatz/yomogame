@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "../../tools/snes/snescore.h"
+#include "../snes/snescore.h"
 #include "../snes/snes_prof.h"
 
 #ifdef __cplusplus

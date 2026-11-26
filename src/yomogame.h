@@ -19,6 +19,7 @@
 #include "tetris/tetris.h"
 #include "nes/nes_scene.h"
 #include "gb/gb_scene.h"
+#include "snes/snes_scene.h"
 
 namespace yomogame {
 
@@ -89,7 +90,8 @@ class SelectScene : public Scene {
       if (b.A && !prev_.A) {
         if      (selected_ == 0) next = new tetris::TetrisScene();
         else if (selected_ == 1) next = new nes::NesScene();
-        else                     next = new gb::GbScene();
+        else if (selected_ == 2) next = new gb::GbScene();
+        else                     next = new snes::SnesScene();
       }
       if (b.DOWN && !prev_.DOWN && selected_ < kCount - 1) selected_++;
       if (b.UP   && !prev_.UP   && selected_ > 0)          selected_--;
@@ -105,8 +107,8 @@ class SelectScene : public Scene {
 
   private:
     BatteryIndicator battery_;
-    static constexpr int kCount = 3;
-    static constexpr const char* kNames[kCount] = {"TETRIS", "NES", "GB"};
+    static constexpr int kCount = 4;
+    static constexpr const char* kNames[kCount] = {"TETRIS", "NES", "GB", "SNES"};
 
     input::ButtonState prev_{};
     int selected_{0};
@@ -132,8 +134,8 @@ class SelectScene : public Scene {
     }
 
     void draw_item(TFT_eSPI& s, int i) {
-      const int w = 150, h = 38, x = (SCREEN_W - w) / 2;
-      int y = 62 + i * 48;
+      const int w = 150, h = 32, x = (SCREEN_W - w) / 2;
+      int y = 56 + i * 40;
       bool sel = i == selected_;
       uint16_t bg = sel ? dark_brown(s) : TFT_BLACK;
       s.drawRect(x, y, w, h, TFT_WHITE);
@@ -175,6 +177,9 @@ class BootScene : public Scene {
     Scene* tick(Context& ctx) override {
       if (millis() - started_ >= 2000) {
         ctx.audio.set_source(nullptr, nullptr);
+#ifdef SNES_AUTOSTART
+        return new snes::SnesScene();   // development (env:v2-snes-dev)
+#endif
         return new SelectScene();
       }
       return this;

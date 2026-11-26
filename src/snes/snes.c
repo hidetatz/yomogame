@@ -35,6 +35,7 @@ static inline int snes_getAccessTime(Snes* snes, uint32_t adr);
 
 Snes* snes_init(void) {
   Snes* snes = SNES_ALLOC_FAST(sizeof(Snes));
+  snes->romMap = SNES_ALLOC_FAST(512 * sizeof(uint8_t*));
   snes->cpu = cpu_init(snes, snes_cpuRead, snes_cpuWrite, snes_cpuIdle);
   snes->apu = apu_init(snes);
   snes->dma = dma_init(snes);
@@ -54,6 +55,7 @@ void snes_free(Snes* snes) {
   cart_free(snes->cart);
   input_free(snes->input1);
   input_free(snes->input2);
+  free(snes->romMap);
   free(snes);
 }
 

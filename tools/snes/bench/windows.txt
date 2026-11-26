@@ -1,6 +1,7 @@
-# Device benchmark windows: <name> <first frame> <frames>
-# Each starts from a save state taken at <first frame> of the scenario in
-# games.txt (bench/make_states.sh), so the slow device only runs gameplay.
-smw 2080 120
-cmm 4700 120
-sdk 3180 120
+# Device benchmark windows: <name> <scenario in games.txt> <first frame> <frames>
+# Each starts from a save state taken at <first frame> of the scenario
+# (bench/make_states.sh), so the slow device only runs the part measured.
+smw  smw 2080 120
+cmm  cmm 4700 120
+sdk  sdk 3180 120
+smwt smw 600  120

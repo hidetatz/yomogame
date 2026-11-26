@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../tools/snes/snescore.h"
+#include "snescore.h"
 #include "snes.h"
 #include "ppu.h"
 
@@ -88,6 +88,11 @@ int snescore_frame(uint16_t* out) {
 }
 
 void snescore_samples(int16_t* out, int frames) { snes_setSamples(g_snes, out, frames); }
+
+uint8_t* snescore_sram(int* size) {
+  *size = g_snes->cart->ramSize;
+  return g_snes->cart->ram;
+}
 
 int snescore_save_state(uint8_t** out) {
   int size = snes_saveState(g_snes, NULL);
