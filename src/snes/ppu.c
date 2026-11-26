@@ -10,6 +10,7 @@
 #include "statehandler.h"
 #include "snes_prof.h"
 #include "snes_alloc.h"
+#include <stddef.h>
 
 // array for layer definitions per mode:
 //   0-7: mode 0-7; 8: mode 1 + l3prio; 9: mode 7 + extbg
@@ -72,9 +73,13 @@ static bool ppu_getWindowState(Ppu* ppu, int layer, int x);
 static void ppu_evaluateSprites(Ppu* ppu, int line);
 static uint16_t ppu_getVramRemap(Ppu* ppu);
 
+static void ppu_asyncSync(Ppu* ppu);
+static void ppu_asyncPushWrite(Ppu* ppu, int type, int index, uint16_t value);
+
 Ppu* ppu_init(Snes* snes) {
   Ppu* ppu = SNES_ALLOC_FAST(sizeof(Ppu));
   ppu->snes = snes;
+  ppu->async = NULL;
   for(int i = 0; i < 2; i++) ppu->field[i] = SNES_ALLOC_SLOW(256 * 239 * sizeof(uint16_t));
   return ppu;
 }
@@ -182,6 +187,7 @@ void ppu_reset(Ppu* ppu) {
   ppu->ppu1openBus = 0;
   ppu->ppu2openBus = 0;
   for(int i = 0; i < 2; i++) memset(ppu->field[i], 0, 256 * 239 * sizeof(uint16_t));
+  if(ppu->async) ppu_asyncSync(ppu);
 }
 
 void ppu_handleState(Ppu* ppu, StateHandler* sh) {
@@ -239,6 +245,7 @@ void ppu_handleState(Ppu* ppu, StateHandler* sh) {
   sh_handleByteArray(sh, ppu->highOam, 0x20);
   sh_handleByteArray(sh, ppu->objPixelBuffer, 256);
   sh_handleByteArray(sh, ppu->objPriorityBuffer, 256);
+  if(!sh->saving && ppu->async) ppu_asyncSync(ppu);
 }
 
 bool ppu_checkOverscan(Ppu* ppu) {
@@ -576,12 +583,147 @@ static inline void ppu_pixelColor(Ppu* ppu, int actMode, int pixel, int layer, i
   }
 }
 
+
+SNES_HOT static void ppu_renderLine(Ppu* ppu, int line);
+
+// ---------------------------------------------------------------------------
+// Async rendering (ppu_asyncEnable). One producer (the emulation thread) and
+// one consumer (ppu_asyncWorker) share a byte ring of 4-byte aligned records:
+//   PPU_REC_VRAM / PPU_REC_CGRAM: header (type | index << 8), value word
+//   PPU_REC_LINE: header (type | line << 8), then the register snapshot
+//   PPU_REC_WRAP: rest of the ring unused, continue at offset 0
+// Positions are free-running byte counts; the consumer applies writes to its
+// own Ppu (shadow) in order, so each line sees VRAM/CGRAM as they were when
+// the emulation reached it.
+// ---------------------------------------------------------------------------
+
+enum { PPU_REC_VRAM = 1, PPU_REC_CGRAM = 2, PPU_REC_LINE = 3, PPU_REC_WRAP = 4 };
+#define PPU_SNAP_BYTES ((offsetof(Ppu, cgram) + 3) & ~(size_t) 3)
+#define PPU_RING_BYTES (16 * 1024)
+
+struct PpuAsync {
+  Ppu* ppu;           // the emulation's PPU
+  Ppu* shadow;        // the worker's copy (registers per line, own VRAM/CGRAM)
+  uint8_t* ring;
+  uint32_t head;      // written by the producer only
+  uint32_t tail;      // written by the consumer only
+  bool shadowPalDirty;
+};
+
+static inline uint32_t ppu_ringLoad(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void ppu_ringStore(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+
+// Room for `bytes` at the head (wrapping if needed); waits for the consumer.
+static uint8_t* ppu_ringReserve(PpuAsync* a, uint32_t bytes) {
+  uint32_t off = a->head % PPU_RING_BYTES;
+  if(off + bytes > PPU_RING_BYTES) {
+    uint32_t pad = PPU_RING_BYTES - off;
+    while(a->head + pad - ppu_ringLoad(&a->tail) > PPU_RING_BYTES) {}
+    *(uint32_t*) (a->ring + off) = PPU_REC_WRAP;
+    a->head += pad;
+    ppu_ringStore(&a->head, a->head);
+    off = 0;
+  }
+  while(a->head + bytes - ppu_ringLoad(&a->tail) > PPU_RING_BYTES) {}
+  return a->ring + off;
+}
+
+static inline void ppu_ringCommit(PpuAsync* a, uint32_t bytes) {
+  ppu_ringStore(&a->head, a->head + bytes);
+}
+
+static void ppu_asyncPushWrite(Ppu* ppu, int type, int index, uint16_t value) {
+  PpuAsync* a = ppu->async;
+  uint32_t* r = (uint32_t*) ppu_ringReserve(a, 8);
+  r[0] = type | (index << 8);
+  r[1] = value;
+  ppu_ringCommit(a, 8);
+}
+
+static void ppu_asyncPushLine(Ppu* ppu, int line) {
+  PpuAsync* a = ppu->async;
+  uint32_t* r = (uint32_t*) ppu_ringReserve(a, 4 + PPU_SNAP_BYTES);
+  r[0] = PPU_REC_LINE | (line << 8);
+  memcpy(r + 1, ppu, offsetof(Ppu, cgram));
+  ppu_ringCommit(a, 4 + PPU_SNAP_BYTES);
+}
+
+void ppu_asyncDrain(Ppu* ppu) {
+  PpuAsync* a = ppu->async;
+  if(!a) return;
+  while(ppu_ringLoad(&a->tail) != a->head) {}
+}
+
+// After reset / state load: wait for the worker, then copy the memories.
+static void ppu_asyncSync(Ppu* ppu) {
+  PpuAsync* a = ppu->async;
+  ppu_asyncDrain(ppu);
+  memcpy(a->shadow, ppu, sizeof(Ppu));
+  a->shadow->async = NULL;
+  a->shadowPalDirty = true;
+}
+
+PpuAsync* ppu_asyncEnable(Ppu* ppu) {
+  PpuAsync* a = SNES_ALLOC_FAST(sizeof(PpuAsync));
+  a->ppu = ppu;
+  a->shadow = SNES_ALLOC_SLOW(sizeof(Ppu));
+  a->ring = SNES_ALLOC_FAST(PPU_RING_BYTES);
+  a->head = a->tail = 0;
+  ppu->async = a;
+  ppu_asyncSync(ppu);
+  return a;
+}
+
+SNES_HOT void ppu_asyncWorker(PpuAsync* a) {
+  Ppu* sh = a->shadow;
+  uint32_t tail = a->tail;
+  for(;;) {
+    while(ppu_ringLoad(&a->head) == tail) {}
+    const uint32_t* r = (const uint32_t*) (a->ring + tail % PPU_RING_BYTES);
+    uint32_t type = r[0] & 0xff;
+    uint32_t used;
+    if(type == PPU_REC_VRAM) {
+      sh->vram[r[0] >> 8] = r[1];
+      used = 8;
+    } else if(type == PPU_REC_CGRAM) {
+      sh->cgram[r[0] >> 8] = r[1];
+      a->shadowPalDirty = true;
+      used = 8;
+    } else if(type == PPU_REC_LINE) {
+      // registers as the emulation had them; the shadow keeps its own
+      // memories, async handle and palette-cache state
+      memcpy(sh, r + 1, offsetof(Ppu, cgram));
+      sh->async = NULL;
+      sh->palDirty = a->shadowPalDirty;
+      SNES_PROF_IN(SNES_PROF_PPU);
+      ppu_renderLine(sh, r[0] >> 8);
+      SNES_PROF_OUT();
+      a->shadowPalDirty = sh->palDirty;
+      used = 4 + PPU_SNAP_BYTES;
+    } else { // PPU_REC_WRAP
+      used = PPU_RING_BYTES - tail % PPU_RING_BYTES;
+    }
+    tail += used;
+    ppu_ringStore(&a->tail, tail);
+  }
+}
+
 SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
   // called for lines 1-224/239
-  if(!lutReady) ppu_initLuts();
-  if(!rankReady) ppu_initRanks();
   memset(ppu->objPixelBuffer, 0, sizeof(ppu->objPixelBuffer));
   if(!ppu->forcedBlank) ppu_evaluateSprites(ppu, line - 1);
+  if(ppu->async) {
+    ppu_asyncPushLine(ppu, line);
+  } else {
+    ppu_renderLine(ppu, line);
+  }
+}
+
+// Everything of ppu_runLine after sprite evaluation (which updates the
+// CPU-visible range/time-over flags, so it stays with the emulation).
+SNES_HOT static void ppu_renderLine(Ppu* ppu, int line) {
+  if(!lutReady) ppu_initLuts();
+  if(!rankReady) ppu_initRanks();
   if(ppu->mode == 7) ppu_calculateMode7Starts(ppu, line);
   uint16_t* out = ppu->field[ppu->evenFrame ? 0 : 1] + (line - 1) * 256;
   if(ppu->forcedBlank) {
@@ -1224,12 +1366,14 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
       // TODO: vram access during rendering (also cgram and oam)
       uint16_t vramAdr = ppu_getVramRemap(ppu);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0xff00) | val;
+      if(ppu->async) ppu_asyncPushWrite(ppu, PPU_REC_VRAM, vramAdr & 0x7fff, ppu->vram[vramAdr & 0x7fff]);
       if(!ppu->vramIncrementOnHigh) ppu->vramPointer += ppu->vramIncrement;
       break;
     }
     case 0x19: {
       uint16_t vramAdr = ppu_getVramRemap(ppu);
       ppu->vram[vramAdr & 0x7fff] = (ppu->vram[vramAdr & 0x7fff] & 0x00ff) | (val << 8);
+      if(ppu->async) ppu_asyncPushWrite(ppu, PPU_REC_VRAM, vramAdr & 0x7fff, ppu->vram[vramAdr & 0x7fff]);
       if(ppu->vramIncrementOnHigh) ppu->vramPointer += ppu->vramIncrement;
       break;
     }
@@ -1263,6 +1407,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
       if(!ppu->cgramSecondWrite) {
         ppu->cgramBuffer = val;
       } else {
+        if(ppu->async) ppu_asyncPushWrite(ppu, PPU_REC_CGRAM, ppu->cgramPointer, (val << 8) | ppu->cgramBuffer);
         ppu->cgram[ppu->cgramPointer++] = (val << 8) | ppu->cgramBuffer;
         ppu->palDirty = true;
       }

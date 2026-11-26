@@ -6,6 +6,7 @@
 #include <stdbool.h>
 
 typedef struct Ppu Ppu;
+typedef struct PpuAsync PpuAsync;
 
 #include "snes.h"
 #include "statehandler.h"
@@ -123,6 +124,8 @@ struct Ppu {
   uint8_t ppu2openBus;
   // output: 256 x 239 RGB565 per field (even, odd frame)
   uint16_t* field[2];
+  // non-NULL: lines are rendered by another thread (ppu_asyncWorker)
+  PpuAsync* async;
   // big arrays last: keeps the hot fields above at small offsets (cheap loads)
   uint16_t cgram[0x100];
   uint16_t oam[0x100];
@@ -141,6 +144,16 @@ void ppu_runLine(Ppu* ppu, int line);
 uint8_t ppu_read(Ppu* ppu, uint8_t adr);
 void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val);
 // The frame to show (main screen, RGB565) and its height (224 or 239).
+// With async rendering, call ppu_asyncDrain first.
 const uint16_t* ppu_frame(Ppu* ppu, int* height);
+
+// Async rendering: the emulating thread evaluates sprites and queues, per
+// line, a snapshot of the PPU registers (the struct up to cgram) plus every
+// VRAM/CGRAM write in order; a worker thread replays the writes on its own
+// copy of the PPU and renders each line from its snapshot. Same output as
+// rendering in place.
+PpuAsync* ppu_asyncEnable(Ppu* ppu);   // returns the handle for the worker
+void ppu_asyncWorker(PpuAsync* a);      // never returns; run it on the other core
+void ppu_asyncDrain(Ppu* ppu);         // waits until every queued line is rendered
 
 #endif

@@ -27,6 +27,7 @@ void snescore_run_frame(void) { snes_runFrame(g_snes); }
 
 int snescore_frame(uint16_t* out) {
   int h;
+  ppu_asyncDrain(g_snes->ppu);
   const uint16_t* field = ppu_frame(g_snes->ppu, &h);
   memcpy(out, field, (size_t)SNESCORE_W * h * sizeof(uint16_t));
   memset(out + SNESCORE_W * h, 0, (size_t)SNESCORE_W * (SNESCORE_H - h) * sizeof(uint16_t));
@@ -44,3 +45,6 @@ int snescore_save_state(uint8_t** out) {
 bool snescore_load_state(const uint8_t* data, int len) {
   return snes_loadState(g_snes, (uint8_t*)data, len);
 }
+
+void* snescore_async_enable(void) { return ppu_asyncEnable(g_snes->ppu); }
+void snescore_async_worker(void* handle) { ppu_asyncWorker((PpuAsync*) handle); }

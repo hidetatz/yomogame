@@ -70,7 +70,7 @@ void snes_reset(Snes* snes, bool hard) {
   snes->hPos = 0;
   snes->vPos = 0;
   snes->frames = 0;
-  snes->cycles = 0;
+  snes->lineBase = 0;
   snes->syncCycle = 0;
   snes->apuCatchup = 0;
   snes->apuLastCycle = 0;
@@ -86,7 +86,7 @@ void snes_reset(Snes* snes, bool hard) {
   snes->inVblank = false;
   memset(snes->portAutoRead, 0, sizeof(snes->portAutoRead));
   snes->autoJoyRead = false;
-  snes->autoJoyTimer = 0;
+  snes->autoJoyEnd = 0;
   snes->ppuLatch = false;
   snes->multiplyA = 0xff;
   snes->multiplyResult = 0xfe01;
@@ -109,6 +109,9 @@ void snes_buildMemMap(Snes* snes) {
 }
 
 void snes_handleState(Snes* snes, StateHandler* sh) {
+  // LakeSnes' autoJoyTimer: master cycles left of the auto-joypad read
+  uint64_t nowCycles = snes_now(snes);
+  uint16_t autoJoyTimer = snes->autoJoyEnd > nowCycles ? (uint16_t) (snes->autoJoyEnd - nowCycles) : 0;
   sh_handleBools(sh,
     &snes->palTiming, &snes->hIrqEnabled, &snes->vIrqEnabled, &snes->nmiEnabled, &snes->inNmi, &snes->irqCondition,
     &snes->inIrq, &snes->inVblank, &snes->autoJoyRead, &snes->ppuLatch, &snes->fastMem, NULL
@@ -117,20 +120,26 @@ void snes_handleState(Snes* snes, StateHandler* sh) {
   sh_handleWords(sh,
     &snes->hPos, &snes->vPos, &snes->hTimer, &snes->vTimer,
     &snes->portAutoRead[0], &snes->portAutoRead[1], &snes->portAutoRead[2], &snes->portAutoRead[3],
-    &snes->autoJoyTimer, &snes->multiplyResult, &snes->divideA, &snes->divideResult, NULL
+    &autoJoyTimer, &snes->multiplyResult, &snes->divideA, &snes->divideResult, NULL
   );
   sh_handleInts(sh, &snes->ramAdr, &snes->frames, NULL);
-  sh_handleLongLongs(sh, &snes->cycles, &snes->syncCycle, NULL);
+  uint64_t cycles = snes_now(snes);
+  sh_handleLongLongs(sh, &cycles, &snes->syncCycle, NULL);
+  if(!sh->saving) {
+    // hPos is loaded above
+    snes->lineBase = cycles - snes->hPos;
+    snes->autoJoyEnd = cycles + autoJoyTimer;
+  }
   // stored as LakeSnes' double (owed APU cycles), for state compatibility
   double apuCatchupCycles = 0;
   if(sh->saving) {
-    int64_t owed = snes->apuCatchup + (int64_t) (snes->cycles - snes->apuLastCycle) * APU_NUM;
+    int64_t owed = snes->apuCatchup + (int64_t) (snes_now(snes) - snes->apuLastCycle) * APU_NUM;
     apuCatchupCycles = (double) owed / (double) apuDen(snes);
   }
   sh_handleDoubles(sh, &apuCatchupCycles, NULL);
   if(!sh->saving) {
     snes->apuCatchup = llround(apuCatchupCycles * (double) apuDen(snes));
-    snes->apuLastCycle = snes->cycles;
+    snes->apuLastCycle = snes_now(snes);
     snes->plainLimit = 0;
   }
   sh_handleByteArray(sh, snes->ram, 0x20000);
@@ -175,12 +184,7 @@ static inline int snes_lastStepPos(Snes* snes) {
 
 // Advances `steps` 2-cycle steps known to be plain.
 static inline void snes_plainSteps(Snes* snes, int steps) {
-  snes->cycles += 2 * steps;
   snes->hPos += 2 * steps;
-  if(snes->autoJoyTimer > 0) {
-    int need = (snes->autoJoyTimer + 1) / 2;   // steps until it stops at <= 0
-    snes->autoJoyTimer -= 2 * (steps < need ? steps : need);
-  }
 }
 
 SNES_HOT static void snes_runCyclesSlow(Snes* snes, int cycles);
@@ -239,11 +243,11 @@ SNES_HOT static void snes_runCyclesSlow(Snes* snes, int cycles) {
 
 void snes_syncCycles(Snes* snes, bool start, int syncCycles) {
   if(start) {
-    snes->syncCycle = snes->cycles;
-    int count = syncCycles - (snes->cycles % syncCycles);
+    snes->syncCycle = snes_now(snes);
+    int count = syncCycles - (snes->syncCycle % syncCycles);
     snes_runCycles(snes, count);
   } else {
-    int count = syncCycles - ((snes->cycles - snes->syncCycle) % syncCycles);
+    int count = syncCycles - ((snes_now(snes) - snes->syncCycle) % syncCycles);
     snes_runCycles(snes, count);
   }
 }
@@ -251,7 +255,6 @@ void snes_syncCycles(Snes* snes, bool start, int syncCycles) {
 SNES_HOT static void snes_runCycle(Snes* snes) {
   SNES_PROF_COUNT(SNES_CNT_FULLSTEP);
   snes->plainLimit = 0;
-  snes->cycles += 2;
   // check for h/v timer irq's
   bool condition = (
     (snes->vIrqEnabled || snes->hIrqEnabled) &&
@@ -286,7 +289,7 @@ SNES_HOT static void snes_runCycle(Snes* snes) {
       snes->inNmi = true;
       if(snes->autoJoyRead) {
         // TODO: this starts a little after start of vblank
-        snes->autoJoyTimer = 4224;
+        snes->autoJoyEnd = snes_now(snes) + 4224; // as the timer, counted from this step
         snes_doAutoJoypad(snes);
       }
       if(snes->nmiEnabled) {
@@ -302,12 +305,12 @@ SNES_HOT static void snes_runCycle(Snes* snes) {
     if(!snes->inVblank) snes->dma->hdmaRunRequested = true;
   }
   // handle autoJoyRead-timer
-  if(snes->autoJoyTimer > 0) snes->autoJoyTimer -= 2;
   // increment position
   snes->hPos += 2;
   if(!snes->palTiming) {
     // line 240 of odd frame with no interlace is 4 cycles shorter
     if((snes->hPos == 1360 && snes->vPos == 240 && !snes->ppu->evenFrame && !snes->ppu->frameInterlace) || snes->hPos == 1364) {
+      snes->lineBase += snes->hPos;
       snes->hPos = 0;
       snes->vPos++;
       // even interlace frame is 263 lines
@@ -319,6 +322,7 @@ SNES_HOT static void snes_runCycle(Snes* snes) {
   } else {
     // line 311 of odd frame with interlace is 4 cycles longer
     if((snes->hPos == 1364 && (snes->vPos != 311 || snes->ppu->evenFrame || !snes->ppu->frameInterlace)) || snes->hPos == 1368) {
+      snes->lineBase += snes->hPos;
       snes->hPos = 0;
       snes->vPos++;
       // even interlace frame is 313 lines
@@ -332,8 +336,9 @@ SNES_HOT static void snes_runCycle(Snes* snes) {
 
 SNES_HOT static void snes_catchupApu(Snes* snes) {
   int64_t den = apuDen(snes);
-  snes->apuCatchup += (int64_t) (snes->cycles - snes->apuLastCycle) * APU_NUM;
-  snes->apuLastCycle = snes->cycles;
+  uint64_t now = snes_now(snes);
+  snes->apuCatchup += (int64_t) (now - snes->apuLastCycle) * APU_NUM;
+  snes->apuLastCycle = now;
   int catchupCycles = (int) (snes->apuCatchup / den);
   int ranCycles = apu_runCycles(snes->apu, catchupCycles);
   snes->apuCatchup -= (int64_t) ranCycles * den;
@@ -418,7 +423,7 @@ static uint8_t snes_readReg(Snes* snes, uint16_t adr) {
       return val | (snes->openBus & 0x7f);
     }
     case 0x4212: {
-      uint8_t val = (snes->autoJoyTimer > 0);
+      uint8_t val = (snes->autoJoyEnd > snes_now(snes));
       val |= (snes->hPos < 4 || snes->hPos >= 1096) << 6;
       val |= snes->inVblank << 7;
       return val | (snes->openBus & 0x3e);
@@ -461,7 +466,7 @@ static void snes_writeReg(Snes* snes, uint16_t adr, uint8_t val) {
   switch(adr) {
     case 0x4200: {
       snes->autoJoyRead = val & 0x1;
-      if(!snes->autoJoyRead) snes->autoJoyTimer = 0;
+      if(!snes->autoJoyRead) snes->autoJoyEnd = snes_now(snes);
       snes->hIrqEnabled = val & 0x10;
       snes->vIrqEnabled = val & 0x20;
       if(!snes->hIrqEnabled && !snes->vIrqEnabled) {
@@ -625,7 +630,7 @@ SNES_HOT uint8_t snes_read(Snes* snes, uint32_t adr) {
 // CPU access, so test them before paying for the call.
 static inline bool snes_dmaPending(Snes* snes) {
   Dma* dma = snes->dma;
-  return dma->hdmaInitRequested || dma->hdmaRunRequested || dma->dmaState != 0;
+  return dma->pendingWord != 0;
 }
 
 SNES_HOT SNES_INLINE void snes_cpuIdle(void* mem, bool waiting) {

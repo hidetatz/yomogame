@@ -34,7 +34,7 @@ struct Snes {
   uint16_t hPos;
   uint16_t vPos;
   uint32_t frames;
-  uint64_t cycles;
+  uint64_t lineBase; // master cycle count at hPos 0 of this line (snes_now)
   uint64_t syncCycle;
   // apu catch-up: owed APU cycles, in 1/apuDen units, accounted up to
   // apuLastCycle (LakeSnes kept a double it added to every 2 master cycles)
@@ -57,7 +57,7 @@ struct Snes {
   // joypad handling
   uint16_t portAutoRead[4]; // as read by auto-joypad read
   bool autoJoyRead;
-  uint16_t autoJoyTimer; // times how long until reading is done
+  uint64_t autoJoyEnd; // snes_now() when auto-joypad reading is done (LakeSnes' autoJoyTimer = end - now)
   bool ppuLatch;
   // multiplication/division
   uint8_t multiplyA;
@@ -80,6 +80,9 @@ Snes* snes_init(void);
 void snes_free(Snes* snes);
 void snes_reset(Snes* snes, bool hard);
 void snes_buildMemMap(Snes* snes);
+// Master cycles since reset. (A line's cycles all advance hPos, so the
+// count is the line's start plus hPos; plain steps then only touch hPos.)
+static inline uint64_t snes_now(const Snes* snes) { return snes->lineBase + snes->hPos; }
 void snes_handleState(Snes* snes, StateHandler* sh);
 void snes_runFrame(Snes* snes);
 // used by dma, cpu

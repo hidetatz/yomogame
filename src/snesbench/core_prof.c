@@ -8,38 +8,46 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xtensa/hal.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 // one translation unit: lets SNES_INLINE (snes_alloc.h) force the bus path inline
 #define SNES_UNITY 1
 
 #include "core_prof.h"
 
-uint32_t prof_acc[SNES_PROF_N];
+uint32_t prof_acc[SNES_PROF_N];   // emulation core, per frame (reset by the caller)
+uint64_t prof_acc0[SNES_PROF_N];  // render worker core, cumulative
 uint32_t snes_prof_count[SNES_CNT_N];
-static int prof_cur;
-static uint32_t prof_t;
+static int prof_core;              // the core the emulation runs on
+static int prof_cur[2];
+static uint32_t prof_t[2];
 
-static inline void prof_switch(int to) {
+static inline void prof_switch(int core, int to) {
   uint32_t now = xthal_get_ccount();
-  prof_acc[prof_cur] += now - prof_t;
-  prof_t = now;
-  prof_cur = to;
+  uint32_t dt = now - prof_t[core];
+  if(core == prof_core) prof_acc[prof_cur[core]] += dt;
+  else prof_acc0[prof_cur[core]] += dt;
+  prof_t[core] = now;
+  prof_cur[core] = to;
 }
 
 int snes_prof_enter(int bucket) {
-  int prev = prof_cur;
-  prof_switch(bucket);
+  int core = xPortGetCoreID();
+  int prev = prof_cur[core];
+  prof_switch(core, bucket);
   return prev;
 }
 
-void snes_prof_leave(int prev) { prof_switch(prev); }
+void snes_prof_leave(int prev) { prof_switch(xPortGetCoreID(), prev); }
 
 void prof_begin(void) {
-  prof_cur = SNES_PROF_CPU;
-  prof_t = xthal_get_ccount();
+  prof_core = xPortGetCoreID();
+  prof_cur[prof_core] = SNES_PROF_CPU;
+  prof_t[prof_core] = xthal_get_ccount();
 }
 
-void prof_end(void) { prof_switch(SNES_PROF_CPU); }
+void prof_end(void) { prof_switch(prof_core, SNES_PROF_CPU); }
 
 #include "../snes/cpu.c"
 #include "../snes/spc.c"

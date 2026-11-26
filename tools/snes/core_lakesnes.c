@@ -61,3 +61,6 @@ int snescore_save_state(uint8_t** out) {
 bool snescore_load_state(const uint8_t* data, int len) {
   return snes_loadState(g_snes, (uint8_t*)data, len);
 }
+
+void* snescore_async_enable(void) { return NULL; }
+void snescore_async_worker(void* handle) { (void) handle; }

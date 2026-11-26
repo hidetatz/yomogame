@@ -12,6 +12,7 @@
 //                     frame numbers stay absolute, so `-s F:x` then
 //                     `-l x -f F` resumes the same run at frame F
 //     -q              no per-run summary on stdout (just the final hash)
+//     -t              render PPU lines on a second thread (if the core can)
 //
 // Input script: one "<frame> <buttons>" per line; the buttons are held from
 // that frame until the next line. Buttons: B Y SELECT START UP DOWN LEFT
@@ -28,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 
 #include "snescore.h"
 
@@ -165,8 +167,13 @@ static uint8_t* read_file(const char* path, int* len) {
   return d;
 }
 
+static void* worker_main(void* h) {
+  snescore_async_worker(h);
+  return NULL;
+}
+
 static void usage(void) {
-  fprintf(stderr, "usage: snesrun ROM [-n frames] [-i input.txt] [-c crc.txt] [-a audio.raw] [-p F:out.png]... [-s F:state] [-l state -f F] [-q]\n");
+  fprintf(stderr, "usage: snesrun ROM [-n frames] [-i input.txt] [-c crc.txt] [-a audio.raw] [-p F:out.png]... [-s F:state] [-l state -f F] [-t] [-q]\n");
   exit(2);
 }
 
@@ -174,7 +181,7 @@ int main(int argc, char** argv) {
   const char* rom_path = NULL, *crc_path = NULL, *audio_path = NULL;
   const char* load_path = NULL, *save_path = NULL;
   int frames = 600, first = 0, save_at = -1;
-  bool quiet = false;
+  bool quiet = false, threaded = false;
   Snap snaps[64];
   int nsnaps = 0;
 
@@ -182,6 +189,7 @@ int main(int argc, char** argv) {
     const char* a = argv[i];
     if (a[0] != '-') { rom_path = a; continue; }
     if (strcmp(a, "-q") == 0) { quiet = true; continue; }
+    if (strcmp(a, "-t") == 0) { threaded = true; continue; }
     if (i + 1 >= argc) usage();
     const char* v = argv[++i];
     switch (a[1]) {
@@ -213,6 +221,11 @@ int main(int argc, char** argv) {
   int rom_len;
   uint8_t* rom = read_file(rom_path, &rom_len);
   if (!snescore_init()) { fprintf(stderr, "core init failed\n"); return 1; }
+  if (threaded) {
+    void* h = snescore_async_enable();
+    pthread_t th;
+    if (!h || pthread_create(&th, NULL, worker_main, h) != 0) { fprintf(stderr, "no threaded rendering\n"); return 1; }
+  }
   if (!snescore_load_owned(rom, rom_len)) { fprintf(stderr, "ROM load failed\n"); return 1; }
   if (load_path) {
     int st_len;

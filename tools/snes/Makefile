@@ -15,14 +15,14 @@ YOMO_OBJ := $(patsubst $(YOMO_DIR)/%.c,$(BUILD)/yomo/%.o,$(YOMO_SRC))
 all: $(BUILD)/snesrun-ref $(BUILD)/snesrun
 
 $(BUILD)/snesrun: $(BUILD)/snesrun.o $(YOMO_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ -lm
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
 $(BUILD)/yomo/%.o: $(YOMO_DIR)/%.c $(wildcard $(YOMO_DIR)/*.h) snescore.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/snesrun-ref: $(BUILD)/snesrun.o $(BUILD)/core_lakesnes.o $(REF_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ -lm
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
 # LakeSnes is vendored as-is; keep its warnings out of our output.
 $(BUILD)/lakesnes/%.o: lakesnes/%.c
@@ -42,6 +42,12 @@ check: $(BUILD)/snesrun
 bench: $(BUILD)/snesrun
 	bench/bench.sh $(BUILD)/snesrun | tee /dev/stderr | tests/check.sh bench/golden.txt
 
+# The same three checks with PPU lines rendered on a second thread.
+check-threaded: $(BUILD)/snesrun
+	SNESRUN_ARGS=-t tests/suite.sh $(BUILD)/snesrun | tests/check.sh
+	SNESRUN_ARGS=-t bench/bench.sh $(BUILD)/snesrun | tests/check.sh bench/golden.txt
+	SNESRUN_ARGS=-t bench/windows.sh $(BUILD)/snesrun | tests/check.sh bench/window_golden.txt
+
 # Device benchmark windows, replayed from their save states on the host.
 windows: $(BUILD)/snesrun
 	bench/windows.sh $(BUILD)/snesrun | tee /dev/stderr | tests/check.sh bench/window_golden.txt
@@ -53,4 +59,4 @@ golden: $(BUILD)/snesrun-ref
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all check bench windows golden clean
+.PHONY: all check check-threaded bench windows golden clean

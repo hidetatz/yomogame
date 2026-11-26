@@ -38,6 +38,12 @@ void snescore_samples(int16_t* out, int frames);
 int snescore_save_state(uint8_t** out);
 bool snescore_load_state(const uint8_t* data, int len);
 
+// Optional: render PPU lines on another thread. Returns a handle to pass to
+// snescore_async_worker on that thread (which never returns), or NULL if the
+// core can't. snescore_frame waits for the frame's lines.
+void* snescore_async_enable(void);
+void snescore_async_worker(void* handle);
+
 #ifdef __cplusplus
 }
 #endif

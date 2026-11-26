@@ -33,10 +33,18 @@ typedef struct DmaChannel {
 
 struct Dma {
   Snes* snes;
+  // dma_handleDma has work iff any of these is set; kept in one word so the
+  // bus can test them with a single load (snes_dmaPending)
+  union {
+    struct {
+      uint8_t dmaState;
+      bool hdmaInitRequested;
+      bool hdmaRunRequested;
+      uint8_t pendingPad; // always 0
+    };
+    uint32_t pendingWord;
+  };
   DmaChannel channel[8];
-  uint8_t dmaState;
-  bool hdmaInitRequested;
-  bool hdmaRunRequested;
 };
 
 Dma* dma_init(Snes* snes);

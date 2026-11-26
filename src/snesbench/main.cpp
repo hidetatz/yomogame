@@ -9,7 +9,8 @@
 // Output lines (115200 baud):
 //   RESULT <name> frames=N avg=..ms max=..ms fps=.. cpu=..ms ppu=..ms apu=..ms dma=..ms vhash=.. ahash=..
 //      per frame: opcodes=.. reads=.. ...                      (CPU-side event counts)
-//      ppu: obj=..ms bg=..ms win=..ms comp=..ms color=..ms   (the ppu total, split)
+//      core0 render: total=..ms bg=.. win=.. comp=.. color=..  (line rendering on the other core)
+//      ppu: obj=..ms bg=..ms win=..ms comp=..ms color=..ms   (the ppu total on this core, split)
 #include <Arduino.h>
 #include <SD.h>
 #include <SPI.h>
@@ -162,6 +163,8 @@ static void run_window(const Window& w) {
   static uint16_t* frame = (uint16_t*)heap_caps_malloc(SNESCORE_W * SNESCORE_H * 2, MALLOC_CAP_SPIRAM);
   static int16_t audio[kAudioPerFrame * 2];
   uint64_t total = 0, part[SNES_PROF_N] = {}, count[SNES_CNT_N] = {};
+  uint64_t render0[SNES_PROF_N];
+  memcpy(render0, prof_acc0, sizeof(render0));
   uint32_t worst = 0, vhash = 0, ahash = 0;
   int ev = 0;
   uint16_t pad = 0;
@@ -208,6 +211,10 @@ static void run_window(const Window& w) {
   Serial.printf("   per frame: opcodes=%.0f reads=%.0f writes=%.0f idles=%.0f slowreads=%.0f slowwrites=%.0f fullsteps=%.0f spcops=%.0f\n",
                 per(SNES_CNT_OPCODE), per(SNES_CNT_READ), per(SNES_CNT_WRITE), per(SNES_CNT_IDLE),
                 per(SNES_CNT_SLOWREAD), per(SNES_CNT_SLOWWRITE), per(SNES_CNT_FULLSTEP), per(SNES_CNT_SPCOP));
+  auto ms0 = [&](int b) { return (prof_acc0[b] - render0[b]) / kCyclesPerMs / n; };
+  Serial.printf("   core0 render: total=%.2fms bg=%.2fms win=%.2fms comp=%.2fms color=%.2fms\n",
+                ms0(SNES_PROF_PPU) + ms0(SNES_PROF_BG) + ms0(SNES_PROF_WIN) + ms0(SNES_PROF_COMP),
+                ms0(SNES_PROF_BG), ms0(SNES_PROF_WIN), ms0(SNES_PROF_COMP), ms0(SNES_PROF_PPU));
   Serial.printf("   ppu: obj=%.2fms bg=%.2fms win=%.2fms comp=%.2fms color=%.2fms\n",
                 ms(SNES_PROF_OBJ), ms(SNES_PROF_BG), ms(SNES_PROF_WIN), ms(SNES_PROF_COMP), ms(SNES_PROF_PPU));
 }
@@ -229,6 +236,14 @@ void setup() {
     return;
   }
   if (!snescore_init()) { Serial.println("ERROR core init"); return; }
+  // PPU lines render on core 0 (the emulation runs here, on core 1). The
+  // worker spins waiting for lines, so core 0's idle-task watchdog is off;
+  // at priority 1 the system tasks there (USB CDC etc.) still preempt it.
+  if (void* h = snescore_async_enable()) {
+    disableCore0WDT();
+    xTaskCreatePinnedToCore([](void* h) { snescore_async_worker(h); }, "ppu", 4096, h, 1, nullptr, 0);
+    Serial.println("   PPU lines render on core 0");
+  }
   Serial.printf("   arena left %u, internal free %u\n", (unsigned)arena_left, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
   for (const Window& w : kWindows) run_window(w);
   Serial.println("== micro (cycles per call)");
