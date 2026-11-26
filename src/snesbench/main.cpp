@@ -1,0 +1,190 @@
+// SNES baseline benchmark firmware (PlatformIO env "snesbench"): runs the
+// LakeSnes reference core as-is on the device over the windows in
+// tools/snes/bench/windows.txt, starting from the save states made by
+// tools/snes/bench/make_states.sh (embedded in flash) with the ROMs read from
+// SD /snes/. Per window it prints wall time per frame, the split between
+// CPU / PPU / APU / DMA, and the video/audio hashes, which must equal
+// tools/snes/bench/window_golden.txt for the run to count.
+//
+// Output lines (115200 baud):
+//   RESULT <name> frames=N avg=..ms max=..ms fps=.. cpu=..ms ppu=..ms apu=..ms dma=..ms vhash=.. ahash=..
+#include <Arduino.h>
+#include <SD.h>
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <esp_heap_caps.h>
+#include <xtensa/hal.h>
+
+#include "../board.h"
+#include "../nes/hw_config.h"
+#include "lakesnes_prof.h"
+
+#define EMBED(sym) \
+  extern const uint8_t _binary_tools_snes_bench_##sym##_start[]; \
+  extern const uint8_t _binary_tools_snes_bench_##sym##_end[];
+EMBED(states_smw_lss) EMBED(states_cmm_lss) EMBED(states_sdk_lss)
+EMBED(smw_txt) EMBED(cmm_txt) EMBED(sdk_txt)
+#define BLOB(sym) _binary_tools_snes_bench_##sym##_start, _binary_tools_snes_bench_##sym##_end
+
+struct Window {
+  const char* name;
+  const char* rom;            // on SD
+  int first, frames;          // tools/snes/bench/windows.txt
+  const uint8_t *state, *state_end;
+  const uint8_t *input, *input_end;
+};
+
+static const Window kWindows[] = {
+  {"smw", "/snes/Super Mario World.sfc", 2080, 120, BLOB(states_smw_lss), BLOB(smw_txt)},
+  {"cmm", "/snes/Chou Makai Mura.sfc", 4700, 120, BLOB(states_cmm_lss), BLOB(cmm_txt)},
+  {"sdk", "/snes/Super Donkey Kong.sfc", 3180, 120, BLOB(states_sdk_lss), BLOB(sdk_txt)},
+};
+
+static constexpr double kCyclesPerMs = 240000.0;
+static constexpr int kAudioPerFrame = 534;   // as tools/snes/snesrun.c
+
+static TFT_eSPI screen;
+
+// ---------------------------------------------------------------- crc32 (as snesrun.c)
+static uint32_t crc_table[256];
+static void crc_init() {
+  for (uint32_t i = 0; i < 256; i++) {
+    uint32_t c = i;
+    for (int k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
+    crc_table[i] = c;
+  }
+}
+static uint32_t crc32_update(uint32_t crc, const void* data, size_t len) {
+  const uint8_t* p = (const uint8_t*)data;
+  crc = ~crc;
+  while (len--) crc = crc_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
+  return ~crc;
+}
+
+// ---------------------------------------------------------------- input script (as snesrun.c)
+struct Event { int frame; uint16_t pad; };
+static constexpr int kMaxEvents = 512;
+static Event events[kMaxEvents];
+static int nevents;
+
+static uint16_t parse_buttons(char* s) {
+  static const char* names[12] = {"B", "Y", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT", "A", "X", "L", "R"};
+  if (strcmp(s, "-") == 0) return 0;
+  uint16_t pad = 0;
+  for (char* tok = strtok(s, "+"); tok; tok = strtok(nullptr, "+"))
+    for (int i = 0; i < 12; i++)
+      if (strcmp(tok, names[i]) == 0) pad |= 1 << i;
+  return pad;
+}
+
+static void parse_input(const uint8_t* p, const uint8_t* end) {
+  nevents = 0;
+  char line[160];
+  while (p < end && nevents < kMaxEvents) {
+    int n = 0;
+    while (p < end && *p != '\n') { if (n < (int)sizeof(line) - 1) line[n++] = *p; p++; }
+    p++;
+    line[n] = 0;
+    if (char* h = strchr(line, '#')) *h = 0;
+    int frame;
+    char btn[128];
+    if (sscanf(line, "%d %127s", &frame, btn) == 2) events[nevents++] = {frame, parse_buttons(btn)};
+  }
+}
+
+// ---------------------------------------------------------------- run
+static uint8_t* read_rom(const char* path, int* len) {
+  File f = SD.open(path);
+  if (!f) return nullptr;
+  *len = f.size();
+  uint8_t* buf = (uint8_t*)heap_caps_malloc(*len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buf) { f.close(); return nullptr; }
+  for (int off = 0; off < *len;) {
+    int n = f.read(buf + off, min(32768, *len - off));
+    if (n <= 0) { free(buf); f.close(); return nullptr; }
+    off += n;
+  }
+  f.close();
+  return buf;
+}
+
+static void run_window(const Window& w) {
+  Serial.printf("== %s: loading %s\n", w.name, w.rom);
+  int len = 0;
+  uint32_t t0 = millis();
+  uint8_t* rom = read_rom(w.rom, &len);
+  if (!rom) { Serial.printf("ERROR %s: cannot read %s\n", w.name, w.rom); return; }
+  Serial.printf("   %d bytes in %lu ms\n", len, millis() - t0);
+  if (!bench_load_rom(rom, len)) { Serial.printf("ERROR %s: ROM load failed\n", w.name); return; }
+  if (!snescore_load_state(w.state, w.state_end - w.state)) {
+    Serial.printf("ERROR %s: state load failed\n", w.name);
+    return;
+  }
+  parse_input(w.input, w.input_end);
+  Serial.printf("   psram free %u, internal free %u\n",
+                heap_caps_get_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+
+  static uint16_t frame[SNESCORE_W * SNESCORE_H];
+  static int16_t audio[kAudioPerFrame * 2];
+  uint64_t total = 0, part[PROF_N] = {};
+  uint32_t worst = 0, vhash = 0, ahash = 0;
+  int ev = 0;
+  uint16_t pad = 0;
+
+  for (int f = w.first; f < w.first + w.frames; f++) {
+    while (ev < nevents && events[ev].frame <= f) pad = events[ev++].pad;
+    snescore_set_pad(pad);
+
+    memset(prof_acc, 0, sizeof(prof_acc));
+    uint32_t c0 = xthal_get_ccount();
+    prof_begin();
+    snescore_run_frame();
+    prof_end();
+    uint32_t dt = xthal_get_ccount() - c0;
+    total += dt;
+    if (dt > worst) worst = dt;
+    for (int i = 0; i < PROF_N; i++) part[i] += prof_acc[i];
+
+    int h = snescore_frame(frame);
+    uint32_t crc = crc32_update(0, frame, sizeof(frame));
+    vhash = crc32_update(vhash, &crc, sizeof(crc));
+    snescore_samples(audio, kAudioPerFrame);
+    ahash = crc32_update(ahash, audio, sizeof(audio));
+
+    if ((f - w.first) % 10 == 0) {
+      screen.setSwapBytes(true);
+      screen.pushImage((SCREEN_W - SNESCORE_W) / 2, (SCREEN_H - h) / 2, SNESCORE_W, h, frame);
+    }
+    if ((f - w.first + 1) % 60 == 0)
+      Serial.printf("   frame %d: avg %.1f ms\n", f + 1, total / kCyclesPerMs / (f - w.first + 1));
+    vTaskDelay(1);
+  }
+
+  double n = w.frames, avg = total / kCyclesPerMs / n;
+  Serial.printf("RESULT %s frames=%d avg=%.2fms max=%.2fms fps=%.2f cpu=%.2fms ppu=%.2fms apu=%.2fms dma=%.2fms vhash=%08lx ahash=%08lx\n",
+                w.name, w.frames, avg, worst / kCyclesPerMs, 1000.0 / avg,
+                part[PROF_CPU] / kCyclesPerMs / n, part[PROF_PPU] / kCyclesPerMs / n,
+                part[PROF_APU] / kCyclesPerMs / n, part[PROF_DMA] / kCyclesPerMs / n,
+                (unsigned long)vhash, (unsigned long)ahash);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000);   // let the host's monitor attach to USB CDC
+  screen.init();
+  screen.setRotation(1);
+  screen.fillScreen(TFT_BLACK);
+  digitalWrite(TFT_BL, HIGH);
+
+  Serial.println("snesbench: LakeSnes baseline");
+  crc_init();
+  if (!SD.begin(SD_CS, sd_spi_bus(), 10000000)) {
+    Serial.printf("ERROR %s\n", sd_mount_error());
+    return;
+  }
+  if (!snescore_init()) { Serial.println("ERROR core init"); return; }
+  for (const Window& w : kWindows) run_window(w);
+  Serial.println("DONE");
+}
+
+void loop() { delay(1000); }

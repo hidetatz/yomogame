@@ -1,0 +1,41 @@
+// Thin interface the host runner drives, so the LakeSnes reference
+// (core_lakesnes.c) and the yomogame core (later, src/snes/) can be swapped
+// at link time and compared frame by frame.
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Output frame: 256 x SNESCORE_H, RGB565 (native endian), main-screen pixels.
+// 239-line (overscan) frames are kept in full; 224-line frames leave the rest
+// black, matching what the device would show.
+#define SNESCORE_W 256
+#define SNESCORE_H 239
+
+// Joypad bits, in the order the SNES shifts them out (bit 0 = B).
+enum {
+  PAD_B = 1 << 0, PAD_Y = 1 << 1, PAD_SELECT = 1 << 2, PAD_START = 1 << 3,
+  PAD_UP = 1 << 4, PAD_DOWN = 1 << 5, PAD_LEFT = 1 << 6, PAD_RIGHT = 1 << 7,
+  PAD_A = 1 << 8, PAD_X = 1 << 9, PAD_L = 1 << 10, PAD_R = 1 << 11,
+};
+
+const char* snescore_name(void);
+bool snescore_init(void);
+bool snescore_load(const uint8_t* rom, int len);
+void snescore_set_pad(uint16_t pad);
+void snescore_run_frame(void);
+// Copies the last frame out; returns its visible height (224 or 239).
+int snescore_frame(uint16_t* out /* SNESCORE_W * SNESCORE_H */);
+// Interleaved stereo s16 for the frame just run.
+void snescore_samples(int16_t* out, int frames);
+// Save state: returns its size and a malloc'd buffer in *out (caller frees).
+int snescore_save_state(uint8_t** out);
+bool snescore_load_state(const uint8_t* data, int len);
+
+#ifdef __cplusplus
+}
+#endif
