@@ -128,6 +128,7 @@ void ppu_reset(Ppu* ppu) {
   ppu->timeOver = false;
   ppu->rangeOver = false;
   ppu->objInterlace = false;
+  ppu->objCacheDirty = true;
   for(int i = 0; i < 4; i++) {
     ppu->bgLayer[i].hScroll = 0;
     ppu->bgLayer[i].vScroll = 0;
@@ -253,6 +254,7 @@ void ppu_handleState(Ppu* ppu, StateHandler* sh) {
   ppu->palDirty = true;
   sh_handleWordArray(sh, ppu->oam, 0x100);
   sh_handleByteArray(sh, ppu->highOam, 0x20);
+  ppu->objCacheDirty = true;
   sh_handleByteArray(sh, ppu->objPixelBuffer, 256);
   sh_handleByteArray(sh, ppu->objPriorityBuffer, 256);
   if(!sh->saving && ppu->async) ppu_asyncSync(ppu);
@@ -326,11 +328,13 @@ struct RenderScratch {
   uint32_t planeTab[2][256];
   uint16_t pal565[256];
   uint32_t pal10[256];
+  uint32_t palDirtyBits[8];   // CGRAM entries changed since pal565/pal10 were built
   uint8_t rankTab[10][5][4];
 };
 #define bgLine (g_rs->bgLine)
 #define bgDone (g_rs->bgDone)
 #define winMask (g_rs->winMask)
+#define palDirtyBits (g_rs->palDirtyBits)
 #define winIn (g_rs->winIn)
 #define winUsed (g_rs->winUsed)
 #define scrKey (g_rs->scrKey)
@@ -386,19 +390,38 @@ static void ppu_initLuts(void) {
   lutReady = true;
 }
 
+static inline void ppu_palEntry(Ppu* ppu, const uint8_t* l5, const uint8_t* l6, int i) {
+  uint16_t c = ppu->cgram[i];
+  pal565[i] = (l5[c & 0x1f] << 11) | (l6[(c >> 5) & 0x1f] << 5) | l5[(c >> 10) & 0x1f];
+  pal10[i] = ppu_pack10(c & 0x1f, (c >> 5) & 0x1f, (c >> 10) & 0x1f);
+}
+
+// Brings pal565/pal10 up to date: everything after a brightness change,
+// reset or state load (ppu->palDirty), else just the CGRAM entries written
+// since (palDirtyBits; games that rewrite colors every line via HDMA would
+// otherwise rebuild all 256 each line).
 static void ppu_updatePalette(Ppu* ppu) {
   int bri = ppu->brightness & 15;
-  if(!ppu->palDirty && bri == palBrightness) return;
   const uint8_t* l5 = lut5[bri];
   const uint8_t* l6 = lut6[bri];
-  for(int i = 0; i < 256; i++) {
-    uint16_t c = ppu->cgram[i];
-    pal565[i] = (l5[c & 0x1f] << 11) | (l6[(c >> 5) & 0x1f] << 5) | l5[(c >> 10) & 0x1f];
-    pal10[i] = ppu_pack10(c & 0x1f, (c >> 5) & 0x1f, (c >> 10) & 0x1f);
+  if(ppu->palDirty || bri != palBrightness) {
+    for(int i = 0; i < 256; i++) ppu_palEntry(ppu, l5, l6, i);
+    memset(palDirtyBits, 0, sizeof(palDirtyBits));
+    palBrightness = bri;
+    ppu->palDirty = false;
+    return;
   }
-  palBrightness = bri;
-  ppu->palDirty = false;
+  for(int w = 0; w < 8; w++) {
+    uint32_t bits = palDirtyBits[w];
+    while(bits) {
+      ppu_palEntry(ppu, l5, l6, w * 32 + __builtin_ctz(bits));
+      bits &= bits - 1;
+    }
+    palDirtyBits[w] = 0;
+  }
 }
+
+static inline void ppu_markPal(int i) { palDirtyBits[i >> 5] |= 1u << (i & 31); }
 
 // rank[actMode][layer][prio]: position of (layer, prio) in the mode's
 // front-to-back list (0 = frontmost), 0xff if absent. prio is 0/1 for BG
@@ -623,14 +646,12 @@ SNES_HOT static void ppu_applyObj(Ppu* ppu, uint32_t* key, const uint8_t* mask, 
 // not on the sub screen, keyM likewise), strip by strip, skipping fully
 // transparent strips. Only for the plain case: no mosaic, hires, OPT or
 // mode 7 (then ppu_renderBgLine + ppu_applyBgLine).
-SNES_HOT static void ppu_fusedBg(Ppu* ppu, int y, int layer, const uint32_t* kb,
-                                 uint32_t* keyM, const uint8_t* maskM, uint32_t* keyS, const uint8_t* maskS) {
-  SNES_PROF_IN(SNES_PROF_BG);
-  BgLayer* bg = &ppu->bgLayer[layer];
-  int sy = (y + bg->vScroll) & 0x3ff;
-  int lx = bg->hScroll & 0x3ff;
-  int off = lx & 7;
-  lx &= ~7;
+// The strip loop of ppu_fusedBg, for the screens/masks given; inlined with
+// constant flags so the common cases (main only or main + sub, no windows)
+// get loops without the per-pixel tests.
+static SNES_INLINE_ANY void ppu_fusedStrips(Ppu* ppu, int layer, int sy, int lx, int off, const uint32_t* kb,
+                                            uint32_t* keyM, const uint8_t* maskM, uint32_t* keyS, const uint8_t* maskS,
+                                            const bool M, const bool MM, const bool S, const bool SM) {
   for(int x = -off; x < 256; x += 8, lx = (lx + 8) & 0x3ff) {
     BgStrip st = ppu_bgDecode(ppu, layer, lx, sy);
     if((st.lo | st.hi) == 0) continue;
@@ -643,9 +664,27 @@ SNES_HOT static void ppu_fusedBg(Ppu* ppu, int y, int layer, const uint32_t* kb,
       if(!pixel) continue;
       uint32_t k = kv + pixel;
       int X = x + px;
-      if(keyM && !(maskM && maskM[X]) && k < keyM[X]) keyM[X] = k;
-      if(keyS && !(maskS && maskS[X]) && k < keyS[X]) keyS[X] = k;
+      if(M && !(MM && maskM[X]) && k < keyM[X]) keyM[X] = k;
+      if(S && !(SM && maskS[X]) && k < keyS[X]) keyS[X] = k;
     }
+  }
+}
+
+SNES_HOT static void ppu_fusedBg(Ppu* ppu, int y, int layer, const uint32_t* kb,
+                                 uint32_t* keyM, const uint8_t* maskM, uint32_t* keyS, const uint8_t* maskS) {
+  SNES_PROF_IN(SNES_PROF_BG);
+  BgLayer* bg = &ppu->bgLayer[layer];
+  int sy = (y + bg->vScroll) & 0x3ff;
+  int lx = bg->hScroll & 0x3ff;
+  int off = lx & 7;
+  lx &= ~7;
+  if(keyM && !maskM && !keyS) {
+    ppu_fusedStrips(ppu, layer, sy, lx, off, kb, keyM, NULL, NULL, NULL, true, false, false, false);
+  } else if(keyM && !maskM && keyS && !maskS) {
+    ppu_fusedStrips(ppu, layer, sy, lx, off, kb, keyM, NULL, keyS, NULL, true, false, true, false);
+  } else {
+    ppu_fusedStrips(ppu, layer, sy, lx, off, kb, keyM, maskM, keyS, maskS,
+                    keyM != NULL, maskM != NULL, keyS != NULL, maskS != NULL);
   }
   SNES_PROF_OUT();
 }
@@ -715,6 +754,7 @@ SNES_HOT static void ppu_renderLine(Ppu* ppu, int line);
 // one consumer (ppu_asyncWorker) share a byte ring of 4-byte aligned records:
 //   PPU_REC_VRAM / PPU_REC_CGRAM: header (type | index << 8), value word
 //   PPU_REC_LINE: header (type | line << 8), then the register snapshot
+//   PPU_REC_LINE_NOOBJ: the same without the (empty) sprite line buffers
 //   PPU_REC_FRAME: header, sequence number: every line before it is done
 //   PPU_REC_WRAP: rest of the ring unused, continue at offset 0
 // Positions are free-running byte counts; the consumer applies writes to its
@@ -722,8 +762,9 @@ SNES_HOT static void ppu_renderLine(Ppu* ppu, int line);
 // the emulation reached it.
 // ---------------------------------------------------------------------------
 
-enum { PPU_REC_VRAM = 1, PPU_REC_CGRAM = 2, PPU_REC_LINE = 3, PPU_REC_WRAP = 4, PPU_REC_FRAME = 5 };
+enum { PPU_REC_VRAM = 1, PPU_REC_CGRAM = 2, PPU_REC_LINE = 3, PPU_REC_WRAP = 4, PPU_REC_FRAME = 5, PPU_REC_LINE_NOOBJ = 6 };
 #define PPU_SNAP_BYTES ((offsetof(Ppu, cgram) + 3) & ~(size_t) 3)
+#define PPU_SNAP_NOOBJ_BYTES ((offsetof(Ppu, objPixelBuffer) + 3) & ~(size_t) 3)
 // About a frame and a half of lines, so the emulation can run ahead through
 // the visible lines and the worker catch up during vblank.
 #define PPU_RING_BYTES (192 * 1024)
@@ -808,6 +849,13 @@ bool ppu_asyncGuardRelease(Ppu* ppu) {
 static void ppu_asyncPushLine(Ppu* ppu, int line) {
   PpuAsync* a = ppu->async;
   if(a->guardField == ppu->field[ppu->evenFrame ? 0 : 1]) ppu_asyncGuardFlush(ppu);
+  if(!ppu->objLineUsed) {
+    uint32_t* r = (uint32_t*) ppu_ringReserve(a, 4 + PPU_SNAP_NOOBJ_BYTES);
+    r[0] = PPU_REC_LINE_NOOBJ | (line << 8);
+    memcpy(r + 1, ppu, offsetof(Ppu, objPixelBuffer));
+    ppu_ringCommit(a, 4 + PPU_SNAP_NOOBJ_BYTES);
+    return;
+  }
   uint32_t* r = (uint32_t*) ppu_ringReserve(a, 4 + PPU_SNAP_BYTES);
   r[0] = PPU_REC_LINE | (line << 8);
   memcpy(r + 1, ppu, offsetof(Ppu, cgram));
@@ -847,6 +895,8 @@ static void ppu_asyncSync(Ppu* ppu) {
 PpuAsync* ppu_asyncEnable(Ppu* ppu) {
   PpuAsync* a = SNES_ALLOC_FAST(sizeof(PpuAsync));
   a->ppu = ppu;
+  // PSRAM: measured no faster in internal RAM (BG time is compute-bound),
+  // and the device needs that RAM for the LCD's DMA buffers
   a->shadow = SNES_ALLOC_SLOW(sizeof(Ppu));
   a->ring = SNES_ALLOC_SLOW(PPU_RING_BYTES);
   a->head = a->tail = 0;
@@ -871,19 +921,24 @@ SNES_HOT void ppu_asyncWorker(PpuAsync* a) {
       used = 8;
     } else if(type == PPU_REC_CGRAM) {
       sh->cgram[r[0] >> 8] = r[1];
-      a->shadowPalDirty = true;
+      ppu_markPal(r[0] >> 8);
       used = 8;
-    } else if(type == PPU_REC_LINE) {
+    } else if(type == PPU_REC_LINE || type == PPU_REC_LINE_NOOBJ) {
       // registers as the emulation had them; the shadow keeps its own
       // memories, async handle and palette-cache state
-      memcpy(sh, r + 1, offsetof(Ppu, cgram));
+      if(type == PPU_REC_LINE) {
+        memcpy(sh, r + 1, offsetof(Ppu, cgram));
+      } else {
+        memcpy(sh, r + 1, offsetof(Ppu, objPixelBuffer));
+        memset(sh->objPixelBuffer, 0, sizeof(sh->objPixelBuffer));
+      }
       sh->async = NULL;
       sh->palDirty = a->shadowPalDirty;
       SNES_PROF_IN(SNES_PROF_PPU);
       ppu_renderLine(sh, r[0] >> 8);
       SNES_PROF_OUT();
       a->shadowPalDirty = sh->palDirty;
-      used = 4 + PPU_SNAP_BYTES;
+      used = 4 + (type == PPU_REC_LINE ? PPU_SNAP_BYTES : PPU_SNAP_NOOBJ_BYTES);
     } else if(type == PPU_REC_FRAME) {
       ppu_ringStore(&a->framesDone, r[1]);
       used = 8;
@@ -898,6 +953,7 @@ SNES_HOT void ppu_asyncWorker(PpuAsync* a) {
 SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
   // called for lines 1-224/239
   memset(ppu->objPixelBuffer, 0, sizeof(ppu->objPixelBuffer));
+  ppu->objLineUsed = false;
   if(!ppu->forcedBlank) ppu_evaluateSprites(ppu, line - 1);
   if(ppu->async) {
     ppu_asyncPushLine(ppu, line);
@@ -965,8 +1021,22 @@ SNES_HOT static void ppu_renderLine(Ppu* ppu, int line) {
   const bool addSub = ppu->addSubscreen, subtract = ppu->subtractColor, half = ppu->halfColor;
   const uint32_t fixed = ppu_pack10(ppu->fixedColorR, ppu->fixedColorG, ppu->fixedColorB);
 
+  // Runs of identical inputs (sky, flat backgrounds) give identical output:
+  // reuse the previous pixel's when main key, sub key and window state match.
+  uint32_t lastK = KEY_NONE, lastSK = 0;
+  int lastW = -1;
+  uint16_t lastOut = 0;
   for(int x = 0; x < 256; x++) {
     uint32_t k = mainKey[x];
+    uint32_t skey = needSub ? subKey[x] : 0;
+    int w = colorWin ? colorWin[x] : 0;
+    if(k == lastK && skey == lastSK && w == lastW) {
+      out[x] = lastOut;
+      continue;
+    }
+    lastK = k;
+    lastSK = skey;
+    lastW = w;
     int mainLayer = (k >> 12) & 0xf;
     int pv = k & BGE_PIXEL;
     uint32_t c;
@@ -978,9 +1048,12 @@ SNES_HOT static void ppu_renderLine(Ppu* ppu, int line) {
       c = pal10[pv & 0xff];
     }
     if(mainLayer == 4 && pv < 0xc0) mainLayer = 6; // sprites with palette color < 0xc0
-    int w = colorWin ? colorWin[x] : 0;
-    if(clipTab[w]) c = 0;
     bool mathEnabled = mathTab[w][mainLayer];
+    if(!mathEnabled && !clipTab[w] && !direct[k >> 12 & 0xf]) {
+      out[x] = lastOut = pal565[pv & 0xff];   // no math, no clipping: the cached conversion
+      continue;
+    }
+    if(clipTab[w]) c = 0;
     if(mathEnabled) {
       int secondLayer = 5; // backdrop
       uint32_t c2 = 0;
@@ -1015,7 +1088,7 @@ SNES_HOT static void ppu_renderLine(Ppu* ppu, int line) {
         }
       }
     }
-    out[x] = (l5[c & 0x1f] << 11) | (l6[(c >> 10) & 0x1f] << 5) | l5[(c >> 20) & 0x1f];
+    out[x] = lastOut = (l5[c & 0x1f] << 11) | (l6[(c >> 10) & 0x1f] << 5) | l5[(c >> 20) & 0x1f];
   }
 }
 
@@ -1197,6 +1270,34 @@ SNES_HOT static bool ppu_getWindowState(Ppu* ppu, int layer, int x) {
   return false;
 }
 
+// Decoded OAM for the sprite range search (ppu_evaluateSprites runs it for
+// all 128 sprites every line): y, height on the line grid, size and signed
+// x per sprite, rebuilt when OAM, the sprite size or object interlace
+// change (objCacheDirty). Internal RAM; used by the emulation thread only.
+typedef struct ObjCache {
+  uint8_t y[128];
+  uint8_t height[128];
+  uint8_t size[128];
+  int16_t x[128];
+} ObjCache;
+static ObjCache* g_obj;
+
+static void ppu_objCacheBuild(Ppu* ppu) {
+  if(!g_obj) g_obj = SNES_ALLOC_FAST(sizeof(ObjCache));
+  for(int i = 0; i < 128; i++) {
+    int index = i * 2;
+    int spriteSize = spriteSizes[ppu->objSize][(ppu->highOam[index >> 3] >> ((index & 7) + 1)) & 1];
+    int x = ppu->oam[index] & 0xff;
+    x |= ((ppu->highOam[index >> 3] >> (index & 7)) & 1) << 8;
+    if(x > 255) x -= 512;
+    g_obj->y[i] = ppu->oam[index] >> 8;
+    g_obj->size[i] = spriteSize;
+    g_obj->height[i] = ppu->objInterlace ? spriteSize / 2 : spriteSize;
+    g_obj->x[i] = x;
+  }
+  ppu->objCacheDirty = false;
+}
+
 SNES_HOT static void ppu_evaluateSprites(Ppu* ppu, int line) {
   SNES_PROF_IN(SNES_PROF_OBJ);
   // TODO: rectangular sprites, wierdness with sprites at -256
@@ -1205,19 +1306,15 @@ SNES_HOT static void ppu_evaluateSprites(Ppu* ppu, int line) {
   int tilesFound = 0;
   uint8_t foundSprites[32] = {};
   // iterate over oam to find sprites in range
+  if(ppu->objCacheDirty) ppu_objCacheBuild(ppu);
+  const ObjCache* oc = g_obj;
   for(int i = 0; i < 128; i++) {
-    uint8_t y = ppu->oam[index] >> 8;
-    // check if the sprite is on this line and get the sprite size
-    uint8_t row = line - y;
-    int spriteSize = spriteSizes[ppu->objSize][(ppu->highOam[index >> 3] >> ((index & 7) + 1)) & 1];
-    int spriteHeight = ppu->objInterlace ? spriteSize / 2 : spriteSize;
-    if(row < spriteHeight) {
-      // in y-range, get the x location, using the high bit as well
-      int x = ppu->oam[index] & 0xff;
-      x |= ((ppu->highOam[index >> 3] >> (index & 7)) & 1) << 8;
-      if(x > 255) x -= 512;
+    int e = index >> 1;
+    // check if the sprite is on this line (decoded y / height / x: g_obj)
+    uint8_t row = line - oc->y[e];
+    if(row < oc->height[e]) {
       // if in x-range, record
-      if(x > -spriteSize) {
+      if(oc->x[e] > -(int) oc->size[e]) {
         // break if we found 32 sprites already
         spritesFound++;
         if(spritesFound > 32) {
@@ -1273,6 +1370,7 @@ SNES_HOT static void ppu_evaluateSprites(Ppu* ppu, int line) {
             int screenCol = col + x + px;
             if(pixel > 0 && screenCol >= 0 && screenCol < 256) {
               ppu->objPixelBuffer[screenCol] = 0x80 + 16 * palette + pixel;
+              ppu->objLineUsed = true;
               ppu->objPriorityBuffer[screenCol] = (ppu->oam[index + 1] & 0x3000) >> 12;
             }
           }
@@ -1426,6 +1524,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
     }
     case 0x01: {
       ppu->objSize = val >> 5;
+      ppu->objCacheDirty = true;
       ppu->objTileAdr1 = (val & 7) << 13;
       ppu->objTileAdr2 = ppu->objTileAdr1 + (((val & 0x18) + 8) << 9);
       break;
@@ -1448,6 +1547,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
     case 0x04: {
       if(ppu->oamInHigh) {
         ppu->highOam[((ppu->oamAdr & 0xf) << 1) | ppu->oamSecondWrite] = val;
+        ppu->objCacheDirty = true;
         if(ppu->oamSecondWrite) {
           ppu->oamAdr++;
           if(ppu->oamAdr == 0) ppu->oamInHigh = false;
@@ -1457,6 +1557,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
           ppu->oamBuffer = val;
         } else {
           ppu->oam[ppu->oamAdr++] = (val << 8) | ppu->oamBuffer;
+          ppu->objCacheDirty = true;
           if(ppu->oamAdr == 0) ppu->oamInHigh = true;
         }
       }
@@ -1594,8 +1695,8 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
         ppu->cgramBuffer = val;
       } else {
         if(ppu->async) ppu_asyncPushWrite(ppu, PPU_REC_CGRAM, ppu->cgramPointer, (val << 8) | ppu->cgramBuffer);
+        else ppu_markPal(ppu->cgramPointer);   // (the render thread's: async marks it on replay)
         ppu->cgram[ppu->cgramPointer++] = (val << 8) | ppu->cgramBuffer;
-        ppu->palDirty = true;
       }
       ppu->cgramSecondWrite = !ppu->cgramSecondWrite;
       break;
@@ -1697,6 +1798,7 @@ void ppu_write(Ppu* ppu, uint8_t adr, uint8_t val) {
     case 0x33: {
       ppu->interlace = val & 0x1;
       ppu->objInterlace = val & 0x2;
+      ppu->objCacheDirty = true;
       ppu->overscan = val & 0x4;
       ppu->pseudoHires = val & 0x8;
       ppu->m7extBg = val & 0x40;

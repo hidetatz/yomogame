@@ -25,7 +25,7 @@ static void apu_catchupTimers(Apu* apu);
 Apu* apu_init(Snes* snes) {
   Apu* apu = SNES_ALLOC_FAST(sizeof(Apu));
   apu->snes = snes;
-  apu->ram = SNES_ALLOC_FAST(0x10000);
+  apu->ram = SNES_ALLOC_SLOW(0x10000);   // PSRAM: measured no slower, and it leaves internal RAM spare
   apu->spc = spc_init(apu, apu_spcRead, apu_spcWrite, apu_spcIdle);
   apu->dsp = dsp_init(apu);
   return apu;
@@ -221,12 +221,19 @@ void apu_write(Apu* apu, uint16_t adr, uint8_t val) {
 SNES_HOT SNES_INLINE uint8_t apu_spcRead(void* mem, uint16_t adr) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
+  // plain ARAM unless the I/O page (f0-ff) or the boot ROM area (ffc0-)
+  if((adr & 0xfff0) != 0x00f0 && adr < 0xffc0) return apu->ram[adr];
   return apu_read(apu, adr);
 }
 
 SNES_HOT SNES_INLINE void apu_spcWrite(void* mem, uint16_t adr, uint8_t val) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
+  // writes outside the I/O page only store (the boot ROM shadows reads only)
+  if((adr & 0xfff0) != 0x00f0) {
+    apu->ram[adr] = val;
+    return;
+  }
   apu_write(apu, adr, val);
 }
 

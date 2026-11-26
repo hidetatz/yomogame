@@ -62,10 +62,9 @@ struct Ppu {
   uint16_t objTileAdr1;
   uint16_t objTileAdr2;
   uint8_t objSize;
-  uint8_t objPixelBuffer[256]; // line buffers
-  uint8_t objPriorityBuffer[256];
   bool timeOver;
   bool rangeOver;
+  bool objCacheDirty;   // OAM / sprite size / interlace changed (ppu_objCacheBuild)
   bool objInterlace;
   // background layers
   BgLayer bgLayer[4];
@@ -126,6 +125,13 @@ struct Ppu {
   uint16_t* field[2];
   // non-NULL: lines are rendered by another thread (ppu_asyncWorker)
   PpuAsync* async;
+  // sprite line buffers, filled by ppu_evaluateSprites; objLineUsed says
+  // whether it put anything in them for the current line (the async line
+  // snapshot leaves them out when not). Kept last before the big arrays,
+  // so the snapshot can stop short of them.
+  bool objLineUsed;
+  uint8_t objPixelBuffer[256];
+  uint8_t objPriorityBuffer[256];
   // big arrays last: keeps the hot fields above at small offsets (cheap loads)
   uint16_t cgram[0x100];
   uint16_t oam[0x100];

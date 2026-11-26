@@ -50,32 +50,10 @@ static constexpr int kAudioPerFrame = 534;   // as tools/snes/snesrun.c
 static TFT_eSPI screen;
 static bool async;   // PPU lines render on core 0, output fetched pipelined
 
-// Core allocations (src/snes/snes_alloc.h): hot state in internal RAM,
-// falling back to PSRAM (and saying so) when it doesn't fit. The big structs
-// (WRAM, ARAM, VRAM: ~264KB together) only fit the largest free internal
-// block if nothing small lands in it first, so allocations of 32KB and up
-// are carved from an arena that takes that whole block; small ones use the
-// normal heap. Nothing here is ever freed (one core instance for the run).
-static uint8_t* arena;
-static size_t arena_left;
-
+// Core allocations (src/snes/snes_alloc.h), the same way as the SNES scene
+// in the firmware (src/snes/snes_scene.h): internal RAM, else PSRAM.
 extern "C" void* snes_alloc_fast(size_t n) {
-  n = (n + 15) & ~(size_t)15;
-  if (n >= 32768) {
-    if (!arena) {
-      arena_left = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) - 256;
-      arena = (uint8_t*)heap_caps_malloc(arena_left, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      if (!arena) arena_left = 0;
-    }
-    if (n <= arena_left) {
-      void* p = arena;
-      arena += n;
-      arena_left -= n;
-      return p;
-    }
-  } else if (void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) {
-    return p;
-  }
+  if (void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) return p;
   Serial.printf("   note: %u bytes fell back to PSRAM\n", (unsigned)n);
   return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
@@ -276,7 +254,7 @@ void setup() {
     xTaskCreatePinnedToCore([](void* h) { snescore_async_worker(h); }, "ppu", 4096, h, 1, nullptr, 0);
     Serial.println("   PPU lines render on core 0");
   }
-  Serial.printf("   arena left %u, internal free %u\n", (unsigned)arena_left, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  Serial.printf("   internal free %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
   for (const Window& w : kWindows) run_window(w);
   Serial.println("== micro (cycles per call)");
   bench_micro([](const char* name, double c) { Serial.printf("MICRO %s: %.1f\n", name, c); });

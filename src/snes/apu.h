@@ -31,8 +31,8 @@ struct Apu {
   uint8_t inPorts[6]; // includes 2 bytes of ram
   uint8_t outPorts[4];
   Timer timer[3];
-  // ARAM, allocated apart (SNES_ALLOC_FAST): on the device it has to share the
-  // largest internal block with WRAM, and smaller pieces pack better
+  // ARAM, allocated apart in PSRAM (SNES_ALLOC_SLOW): measured no slower
+  // than internal RAM on the device, which has little to spare
   uint8_t* ram;
 };
 

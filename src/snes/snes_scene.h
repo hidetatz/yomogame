@@ -27,40 +27,15 @@
 
 // --- core allocation hooks (src/snes/snes_alloc.h), single TU via yomogame.h ---
 //
-// The emulation's hottest memory, WRAM (in the 128KB+ Snes struct) and ARAM
-// (64KB), has to be in internal RAM, and together they only just fit the
-// largest free internal block, if nothing small lands there first. So
-// allocations of 64KB and up are carved from an arena that takes that block,
-// and once those two are out the rest of the block goes back to the heap for
-// the smaller allocations (renderer scratch, DSP, ...). VRAM lives in PSRAM
-// (src/snes/ppu.c). Whatever doesn't fit falls back to PSRAM (slower, still
-// correct). Nothing is freed: the SNES scene runs until reset.
-namespace yomogame {
-namespace snes {
-inline uint8_t* g_arena_base = nullptr;
-inline uint8_t* g_arena = nullptr;
-inline size_t g_arena_left = 0;
-}  // namespace snes
-}  // namespace yomogame
-
+// The hottest memory goes to internal RAM: WRAM (in the 128KB+ Snes struct)
+// and the renderer's tables/scratch (13KB). ARAM and both VRAMs live in
+// PSRAM (apu.c, ppu.c): measured no slower, and the LCD's DMA buffers need
+// internal RAM from the same block as WRAM.
+// Whatever doesn't fit falls back to PSRAM (slower, still correct). Nothing
+// is freed: the SNES scene runs until reset.
 extern "C" void* snes_alloc_fast(size_t n) {
-  using namespace yomogame::snes;
-  n = (n + 15) & ~(size_t)15;
-  if (n >= 65536 && n <= g_arena_left) {
-    void* p = g_arena;
-    g_arena += n;
-    g_arena_left -= n;
-    // After WRAM and ARAM, what is left can't hold another such buffer:
-    // give it back to the heap for the smaller allocations that follow.
-    if (g_arena_left < 65536) {
-      heap_caps_realloc(g_arena_base, g_arena - g_arena_base, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      g_arena_left = 0;
-    }
-    return p;
-  }
-  if (n < 65536) {
-    if (void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) return p;
-  }
+  void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (p) return p;
   Serial.printf("[snes] %u bytes fell back to PSRAM\n", (unsigned)n);
   return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
@@ -158,7 +133,7 @@ class SnesScene : public Scene {
     static constexpr int kMaxRoms = 24;
     static constexpr int kNameMax = 256;                 // FAT long names fit whole
     static constexpr int kRows = 6;
-    static constexpr int kLcdRows = 2;                   // LCD DMA chunk: 2 lines (1KB), internal RAM is scarce
+    static constexpr int kLcdRows = 8;                   // LCD DMA chunk: 8 lines (4KB)
     static constexpr int kSnesSamples = 534;             // per frame at 32040Hz (as tools/snes)
     static constexpr int kOutRate = 22050;               // audio engine rate (mono)
     static constexpr int kNominalOut = kSnesSamples * kOutRate / 32040;   // 367
@@ -311,6 +286,14 @@ class SnesScene : public Scene {
 
     /* ---- start ---- */
 
+    static void check_heap(const char* when) {
+#ifdef SNES_AUTOSTART
+      bool ok = heap_caps_check_integrity_all(true);
+      Serial.printf("[snes] heap %s: %s\n", when, ok ? "ok" : "CORRUPT");
+      Serial.flush();
+#endif
+    }
+
     static void log_heap(const char* when) {
       Serial.printf("[snes] %s: internal free %u (largest %u), psram free %u\n", when,
                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -324,7 +307,7 @@ class SnesScene : public Scene {
     // development builds: trace the first few frames
     static void trace(const char* what, uint32_t n) {
 #ifdef SNES_AUTOSTART
-      if (n < 3) Serial.printf("[snes] %s %u\n", what, (unsigned)n);
+      if (n < 3) { Serial.printf("[snes] %s %u\n", what, (unsigned)n); Serial.flush(); }
 #endif
     }
 
@@ -353,20 +336,17 @@ class SnesScene : public Scene {
       f.close();
 
       LittleFS.end();   // mounted for the boot chime; this scene never returns
-      if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
       log_heap("before core");
-      g_arena_left = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      g_arena_left = g_arena_left > 64 ? g_arena_left - 64 : 0;
-      g_arena = g_arena_base = (uint8_t*)heap_caps_malloc(g_arena_left, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      if (!g_arena) g_arena_left = 0;
+      check_heap("before init");
       if (!snescore_init()) { show_error(s, "OUT OF MEMORY"); return; }
-      if (g_arena_left) {   // fewer than two big buffers taken: return the rest anyway
-        heap_caps_realloc(g_arena_base, g_arena - g_arena_base ? g_arena - g_arena_base : 16, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        g_arena_left = 0;
-      }
+      check_heap("after init");
       if (!snescore_load_owned(rom, (int)len)) { show_error(s, "UNSUPPORTED ROM"); return; }
+      check_heap("after load");
       load_sram();
+      check_heap("after sram");
       void* worker = snescore_async_enable();
+      check_heap("after async");
+      if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
       log_heap("after core");
 
       audio_ring_mem_ = (uint8_t*)heap_caps_malloc(kRingBytes + 1, MALLOC_CAP_SPIRAM);
@@ -601,8 +581,7 @@ class SnesScene : public Scene {
     uint16_t* lcd_buf_[2]{nullptr, nullptr};
     uint8_t* lcd_cmd_{nullptr};
 
-    // The LCD's DMA buffers, taken before the emulation's memory (afterwards
-    // internal RAM can be too short for them, depending on the game).
+    // The LCD's DMA buffers (internal RAM, DMA-capable).
     bool lcd_alloc() {
       for (int i = 0; i < 2; i++) {
         lcd_buf_[i] = (uint16_t*)heap_caps_malloc(kLcdRows * kW * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
