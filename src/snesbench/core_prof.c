@@ -9,6 +9,9 @@
 #include <string.h>
 #include <xtensa/hal.h>
 
+// one translation unit: lets SNES_INLINE (snes_alloc.h) force the bus path inline
+#define SNES_UNITY 1
+
 #include "core_prof.h"
 
 uint32_t prof_acc[SNES_PROF_N];
@@ -79,38 +82,42 @@ static void prof_dma_handleDma(Dma* dma, int cycles) {
 #include "../snes/core.c"
 
 // Micro-benchmarks of the CPU-side bus paths, run after the windows (the
-// emulated state is disturbed; nothing is checked afterwards). Cycles per
-// call, empty-loop overhead subtracted.
+// emulated state is disturbed; nothing is checked afterwards). Before each
+// call hPos is put back inside a plain run (600, next event at 1104), so no
+// PPU line, IRQ or APU work is included. Cycles per call, loop overhead
+// (including the hPos store) subtracted.
 void bench_micro(void (*print)(const char* name, double cycles)) {
-  const int n = 100000;
+  const int n = 20000;
+  Snes* snes = g_snes;
   volatile uint32_t sink = 0;
+  snes->dma->hdmaInitRequested = snes->dma->hdmaRunRequested = false;
+  snes->dma->dmaState = 0;
   uint32_t t0 = xthal_get_ccount();
-  for(int i = 0; i < n; i++) sink += i;
+  for(int i = 0; i < n; i++) { snes->hPos = 600; sink += i; }
   uint32_t base = xthal_get_ccount() - t0;
-
-  t0 = xthal_get_ccount();
-  for(int i = 0; i < n; i++) sink += snes_cpuRead(g_snes, 0x7e0000 | (i & 0xffff));
-  print("cpuRead WRAM", (double)(xthal_get_ccount() - t0 - base) / n);
-
-  t0 = xthal_get_ccount();
-  for(int i = 0; i < n; i++) sink += snes_cpuRead(g_snes, 0x808000 | (i & 0x7fff));
-  print("cpuRead ROM", (double)(xthal_get_ccount() - t0 - base) / n);
-
-  t0 = xthal_get_ccount();
-  for(int i = 0; i < n; i++) snes_cpuWrite(g_snes, 0x7e0000 | (i & 0xffff), i);
-  print("cpuWrite WRAM", (double)(xthal_get_ccount() - t0 - base) / n);
-
-  t0 = xthal_get_ccount();
-  for(int i = 0; i < n; i++) sink += snes_rread(g_snes, 0x7e0000 | (i & 0xffff));
-  print("rread WRAM (no timing)", (double)(xthal_get_ccount() - t0 - base) / n);
-
-  t0 = xthal_get_ccount();
-  for(int i = 0; i < n; i++) snes_runCycles(g_snes, 8);
-  print("runCycles(8) incl. events", (double)(xthal_get_ccount() - t0 - base) / n);
-
-  int ops = 0;
-  t0 = xthal_get_ccount();
-  for(int i = 0; i < n; i++) { cpu_runOpcode(g_snes->cpu); ops++; }
-  print("cpu_runOpcode incl. everything", (double)(xthal_get_ccount() - t0 - base) / n);
+#define MICRO(name, body) do { \
+    snes->plainLimit = 0; \
+    t0 = xthal_get_ccount(); \
+    for(int i = 0; i < n; i++) { snes->hPos = 600; body; } \
+    print(name, (double)(xthal_get_ccount() - t0 - base) / n); \
+  } while(0)
+  MICRO("runCycles(8) plain", snes_runCycles(snes, 8));
+  MICRO("cpuRead WRAM", sink += snes_cpuRead(snes, 0x7e0000 | (i & 0xffff)));
+  MICRO("cpuRead ROM", sink += snes_cpuRead(snes, 0x808000 | (i & 0x7fff)));
+  MICRO("cpuWrite WRAM", snes_cpuWrite(snes, 0x7e0000 | (i & 0xffff), i));
+  MICRO("cpuIdle", snes_cpuIdle(snes, false));
+  MICRO("rread WRAM (no timing)", sink += snes_rread(snes, 0x7e0000 | (i & 0xffff)));
+  // NOPs from WRAM (EA = read opcode + idle)
+  memset(snes->ram, 0xea, 0x10000);
+  Cpu* cpu = snes->cpu;
+  cpu->k = 0x7e;
+  cpu->waiting = cpu->stopped = cpu->resetWanted = false;
+  cpu->intWanted = cpu->irqWanted = cpu->nmiWanted = false;
+  MICRO("cpu_runOpcode NOP", { cpu->pc = 0x1000; cpu_runOpcode(cpu); });
+  // LDA $1000 (AD 00 10): opcode + 2 operand reads + data read
+  for(int a = 0; a < 0x10000; a += 3) { snes->ram[a] = 0xad; snes->ram[a + 1] = 0x00; snes->ram[a + 2] = 0x10; }
+  cpu->db = 0x7e;
+  MICRO("cpu_runOpcode LDA abs", { cpu->pc = 0x1002 - 0x1002 % 3; cpu_runOpcode(cpu); });
+#undef MICRO
   (void)sink;
 }

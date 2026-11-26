@@ -11,12 +11,12 @@
 #include "snes_prof.h"
 #include "statehandler.h"
 
-static uint8_t cpu_read(Cpu* cpu, uint32_t adr);
-static void cpu_write(Cpu* cpu, uint32_t adr, uint8_t val);
-static void cpu_idle(Cpu* cpu);
-static void cpu_idleWait(Cpu* cpu);
+static SNES_INLINE uint8_t cpu_read(Cpu* cpu, uint32_t adr);
+static SNES_INLINE void cpu_write(Cpu* cpu, uint32_t adr, uint8_t val);
+static SNES_INLINE void cpu_idle(Cpu* cpu);
+static SNES_INLINE void cpu_idleWait(Cpu* cpu);
 static void cpu_checkInt(Cpu* cpu);
-static uint8_t cpu_readOpcode(Cpu* cpu);
+static SNES_INLINE uint8_t cpu_readOpcode(Cpu* cpu);
 static uint16_t cpu_readOpcodeWord(Cpu* cpu, bool intCheck);
 static uint8_t cpu_getFlags(Cpu* cpu);
 static void cpu_setFlags(Cpu* cpu, uint8_t value);
@@ -136,19 +136,19 @@ void cpu_setIrq(Cpu* cpu, bool state) {
   cpu->irqWanted = state;
 }
 
-static uint8_t cpu_read(Cpu* cpu, uint32_t adr) {
+static SNES_INLINE uint8_t cpu_read(Cpu* cpu, uint32_t adr) {
   return snes_cpuRead(cpu->mem, adr);
 }
 
-static void cpu_write(Cpu* cpu, uint32_t adr, uint8_t val) {
+static SNES_INLINE void cpu_write(Cpu* cpu, uint32_t adr, uint8_t val) {
   snes_cpuWrite(cpu->mem, adr, val);
 }
 
-static void cpu_idle(Cpu* cpu) {
+static SNES_INLINE void cpu_idle(Cpu* cpu) {
   snes_cpuIdle(cpu->mem, false);
 }
 
-static void cpu_idleWait(Cpu* cpu) {
+static SNES_INLINE void cpu_idleWait(Cpu* cpu) {
   snes_cpuIdle(cpu->mem, true);
 }
 
@@ -156,7 +156,7 @@ static void cpu_checkInt(Cpu* cpu) {
   cpu->intWanted = cpu->nmiWanted || (cpu->irqWanted && !cpu->i);
 }
 
-static uint8_t cpu_readOpcode(Cpu* cpu) {
+static SNES_INLINE uint8_t cpu_readOpcode(Cpu* cpu) {
   return cpu_read(cpu, (cpu->k << 16) | cpu->pc++);
 }
 

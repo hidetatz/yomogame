@@ -183,16 +183,27 @@ static inline void snes_plainSteps(Snes* snes, int steps) {
   }
 }
 
-SNES_HOT void snes_runCycles(Snes* snes, int cycles) {
+SNES_HOT static void snes_runCyclesSlow(Snes* snes, int cycles);
+
+// The common case inline: the whole run lies in the known plain run.
+static SNES_INLINE void snes_runCyclesFast(Snes* snes, int cycles) {
   if(snes->hPos + cycles >= 536 && snes->hPos < 536) {
     // if we go past 536, add 40 cycles for dram refersh
     cycles += 40;
   }
-  // fast path: the whole access lies in the known plain run
   if(snes->hPos + cycles <= snes->plainLimit) {
     snes_plainSteps(snes, cycles / 2);
     return;
   }
+  snes_runCyclesSlow(snes, cycles);
+}
+
+void snes_runCycles(Snes* snes, int cycles) {
+  snes_runCyclesFast(snes, cycles);
+}
+
+// cycles already include the DRAM refresh
+SNES_HOT static void snes_runCyclesSlow(Snes* snes, int cycles) {
   // snes_runCycle does something only at a few hPos values; between them a
   // run of steps just advances the clocks, so take those in one go. The IRQ
   // edge detector is kept exact: a run is only skipped through when its
@@ -617,11 +628,11 @@ static inline bool snes_dmaPending(Snes* snes) {
   return dma->hdmaInitRequested || dma->hdmaRunRequested || dma->dmaState != 0;
 }
 
-SNES_HOT void snes_cpuIdle(void* mem, bool waiting) {
+SNES_HOT SNES_INLINE void snes_cpuIdle(void* mem, bool waiting) {
   Snes* snes = (Snes*) mem;
   SNES_PROF_COUNT(SNES_CNT_IDLE);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, 6);
-  snes_runCycles(snes, 6);
+  snes_runCyclesFast(snes, 6);
   if(!waiting) return;
   // WAI/STP: the CPU would come straight back for another 6-cycle idle until
   // an interrupt is wanted. Take those idles in one go while they stay in
@@ -645,12 +656,12 @@ static inline uint8_t* snes_wramPtr(Snes* snes, uint32_t adr) {
   return NULL;
 }
 
-SNES_HOT uint8_t snes_cpuRead(void* mem, uint32_t adr) {
+SNES_HOT SNES_INLINE uint8_t snes_cpuRead(void* mem, uint32_t adr) {
   Snes* snes = (Snes*) mem;
   SNES_PROF_COUNT(SNES_CNT_READ);
   int cycles = snes_getAccessTime(snes, adr);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, cycles);
-  snes_runCycles(snes, cycles);
+  snes_runCyclesFast(snes, cycles);
   uint8_t* p = snes_wramPtr(snes, adr);
   if(!p) {
     uint8_t* rom = snes->romMap[(adr >> 15) & 0x1ff];
@@ -664,12 +675,12 @@ SNES_HOT uint8_t snes_cpuRead(void* mem, uint32_t adr) {
   return *p;
 }
 
-SNES_HOT void snes_cpuWrite(void* mem, uint32_t adr, uint8_t val) {
+SNES_HOT SNES_INLINE void snes_cpuWrite(void* mem, uint32_t adr, uint8_t val) {
   Snes* snes = (Snes*) mem;
   SNES_PROF_COUNT(SNES_CNT_WRITE);
   int cycles = snes_getAccessTime(snes, adr);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, cycles);
-  snes_runCycles(snes, cycles);
+  snes_runCyclesFast(snes, cycles);
   uint8_t* p = snes_wramPtr(snes, adr);
   if(p) {
     *p = val;

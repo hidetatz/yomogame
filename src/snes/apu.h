@@ -24,7 +24,6 @@ struct Apu {
   Snes* snes;
   Spc* spc;
   Dsp* dsp;
-  uint8_t ram[0x10000];
   bool romReadable;
   uint8_t dspAdr;
   uint32_t cycles;
@@ -32,6 +31,8 @@ struct Apu {
   uint8_t inPorts[6]; // includes 2 bytes of ram
   uint8_t outPorts[4];
   Timer timer[3];
+  // big arrays last: keeps the hot fields above at small offsets (cheap loads)
+  uint8_t ram[0x10000];
 };
 
 Apu* apu_init(Snes* snes);

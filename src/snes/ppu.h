@@ -39,21 +39,17 @@ typedef struct WindowLayer {
 struct Ppu {
   Snes* snes;
   // vram access
-  uint16_t vram[0x8000];
   uint16_t vramPointer;
   bool vramIncrementOnHigh;
   uint16_t vramIncrement;
   uint8_t vramRemapMode;
   uint16_t vramReadBuffer;
   // cgram access
-  uint16_t cgram[0x100];
   bool palDirty; // cgram changed since the renderer's palette cache was built
   uint8_t cgramPointer;
   bool cgramSecondWrite;
   uint8_t cgramBuffer;
   // oam access
-  uint16_t oam[0x100];
-  uint8_t highOam[0x20];
   uint8_t oamAdr;
   uint8_t oamAdrWritten;
   bool oamInHigh;
@@ -127,6 +123,11 @@ struct Ppu {
   uint8_t ppu2openBus;
   // output: 256 x 239 RGB565 per field (even, odd frame)
   uint16_t* field[2];
+  // big arrays last: keeps the hot fields above at small offsets (cheap loads)
+  uint16_t cgram[0x100];
+  uint16_t oam[0x100];
+  uint8_t highOam[0x20];
+  uint16_t vram[0x8000];
 };
 
 Ppu* ppu_init(Snes* snes);

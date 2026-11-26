@@ -6,15 +6,16 @@
 #include <stdbool.h>
 
 #include "spc.h"
+#include "apu.h"   // direct calls to the APU bus (no handler pointers)
 #include "snes_alloc.h"
 #include "snes_prof.h"
 #include "statehandler.h"
 
-static uint8_t spc_read(Spc* spc, uint16_t adr);
-static void spc_write(Spc* spc, uint16_t adr, uint8_t val);
-static void spc_idle(Spc* spc);
-static void spc_idleWait(Spc* spc);
-static uint8_t spc_readOpcode(Spc* spc);
+static SNES_INLINE uint8_t spc_read(Spc* spc, uint16_t adr);
+static SNES_INLINE void spc_write(Spc* spc, uint16_t adr, uint8_t val);
+static SNES_INLINE void spc_idle(Spc* spc);
+static SNES_INLINE void spc_idleWait(Spc* spc);
+static SNES_INLINE uint8_t spc_readOpcode(Spc* spc);
 static uint16_t spc_readOpcodeWord(Spc* spc);
 static uint8_t spc_getFlags(Spc* spc);
 static void spc_setFlags(Spc* spc, uint8_t value);
@@ -95,23 +96,23 @@ SNES_HOT void spc_runOpcode(Spc* spc) {
   spc_doOpcode(spc, opcode);
 }
 
-static uint8_t spc_read(Spc* spc, uint16_t adr) {
-  return spc->read(spc->mem, adr);
+static SNES_INLINE uint8_t spc_read(Spc* spc, uint16_t adr) {
+  return apu_spcRead(spc->mem, adr);
 }
 
-static void spc_write(Spc* spc, uint16_t adr, uint8_t val) {
-  spc->write(spc->mem, adr, val);
+static SNES_INLINE void spc_write(Spc* spc, uint16_t adr, uint8_t val) {
+  apu_spcWrite(spc->mem, adr, val);
 }
 
-static void spc_idle(Spc* spc) {
-  spc->idle(spc->mem, false);
+static SNES_INLINE void spc_idle(Spc* spc) {
+  apu_spcIdle(spc->mem, false);
 }
 
-static void spc_idleWait(Spc* spc) {
-  spc->idle(spc->mem, true);
+static SNES_INLINE void spc_idleWait(Spc* spc) {
+  apu_spcIdle(spc->mem, true);
 }
 
-static uint8_t spc_readOpcode(Spc* spc) {
+static SNES_INLINE uint8_t spc_readOpcode(Spc* spc) {
   return spc_read(spc, spc->pc++);
 }
 

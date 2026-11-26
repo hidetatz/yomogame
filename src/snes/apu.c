@@ -19,7 +19,7 @@ static const uint8_t bootRom[0x40] = {
   0xf6, 0xda, 0x00, 0xba, 0xf4, 0xc4, 0xf4, 0xdd, 0x5d, 0xd0, 0xdb, 0x1f, 0x00, 0x00, 0xc0, 0xff
 };
 
-static void apu_cycle(Apu* apu);
+static SNES_INLINE void apu_cycle(Apu* apu);
 static void apu_catchupTimers(Apu* apu);
 
 Apu* apu_init(Snes* snes) {
@@ -115,7 +115,7 @@ static void apu_catchupTimers(Apu* apu) {
   }
 }
 
-SNES_HOT static void apu_cycle(Apu* apu) {
+static SNES_INLINE void apu_cycle(Apu* apu) {
   if((apu->cycles & 0x1f) == 0) {
     // every 32 cycles
     dsp_cycle(apu->dsp);
@@ -216,19 +216,19 @@ void apu_write(Apu* apu, uint16_t adr, uint8_t val) {
   apu->ram[adr] = val;
 }
 
-SNES_HOT uint8_t apu_spcRead(void* mem, uint16_t adr) {
+SNES_HOT SNES_INLINE uint8_t apu_spcRead(void* mem, uint16_t adr) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
   return apu_read(apu, adr);
 }
 
-SNES_HOT void apu_spcWrite(void* mem, uint16_t adr, uint8_t val) {
+SNES_HOT SNES_INLINE void apu_spcWrite(void* mem, uint16_t adr, uint8_t val) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
   apu_write(apu, adr, val);
 }
 
-SNES_HOT void apu_spcIdle(void* mem, bool waiting) {
+SNES_HOT SNES_INLINE void apu_spcIdle(void* mem, bool waiting) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
 }

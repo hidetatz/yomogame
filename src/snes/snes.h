@@ -29,7 +29,6 @@ struct Snes {
   Input* input1;
   Input* input2;
   // ram
-  uint8_t ram[0x20000];
   uint32_t ramAdr;
   // frame timing
   uint16_t hPos;
@@ -73,6 +72,8 @@ struct Snes {
   // else NULL. WRAM is recognized directly; everything else takes the full
   // snes_read path.
   uint8_t* romMap[512];
+  // big arrays last: keeps the hot fields above at small offsets (cheap loads)
+  uint8_t ram[0x20000];
 };
 
 Snes* snes_init(void);

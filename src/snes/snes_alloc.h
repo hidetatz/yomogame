@@ -20,6 +20,30 @@ void* snes_alloc_slow(size_t n);
 #define SNES_HOT IRAM_ATTR
 #else
 #define SNES_HOT
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
+#endif
+#endif
+
+#endif
+#endif
+
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
 #endif
 #endif
 
@@ -34,6 +58,30 @@ void* snes_alloc_slow(size_t n);
 #define SNES_HOT IRAM_ATTR
 #else
 #define SNES_HOT
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
+#endif
+#endif
+
+#endif
+#endif
+
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
 #endif
 #endif
 
@@ -48,6 +96,30 @@ void* snes_alloc_slow(size_t n);
 #define SNES_HOT IRAM_ATTR
 #else
 #define SNES_HOT
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
+#endif
+#endif
+
+#endif
+#endif
+
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
 #endif
 #endif
 
@@ -61,6 +133,30 @@ void* snes_alloc_slow(size_t n);
 #define SNES_HOT IRAM_ATTR
 #else
 #define SNES_HOT
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
+#endif
+#endif
+
+#endif
+#endif
+
+// Small functions on the bus path, forced inline in the device's one-unit
+// build (src/snesbench/core_prof.c defines SNES_UNITY): every call level
+// there can cost a register-window overflow/underflow exception on Xtensa.
+// Plain functions elsewhere (separate units on the host).
+#ifndef SNES_INLINE
+#ifdef SNES_UNITY
+#define SNES_INLINE __attribute__((always_inline)) inline
+#else
+#define SNES_INLINE
 #endif
 #endif
 
