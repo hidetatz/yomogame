@@ -26,6 +26,8 @@ enum {
 const char* snescore_name(void);
 bool snescore_init(void);
 bool snescore_load(const uint8_t* rom, int len);
+// Takes ownership of `rom` (malloc'd); avoids a copy where the core can.
+bool snescore_load_owned(uint8_t* rom, int len);
 void snescore_set_pad(uint16_t pad);
 void snescore_run_frame(void);
 // Copies the last frame out; returns its visible height (224 or 239).

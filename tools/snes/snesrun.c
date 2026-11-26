@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
   int rom_len;
   uint8_t* rom = read_file(rom_path, &rom_len);
   if (!snescore_init()) { fprintf(stderr, "core init failed\n"); return 1; }
-  if (!snescore_load(rom, rom_len)) { fprintf(stderr, "ROM load failed\n"); return 1; }
+  if (!snescore_load_owned(rom, rom_len)) { fprintf(stderr, "ROM load failed\n"); return 1; }
   if (load_path) {
     int st_len;
     uint8_t* st = read_file(load_path, &st_len);

@@ -21,6 +21,12 @@ bool snescore_init(void) {
 
 bool snescore_load(const uint8_t* rom, int len) { return snes_loadRom(g_snes, rom, len); }
 
+bool snescore_load_owned(uint8_t* rom, int len) {
+  bool ok = snes_loadRom(g_snes, rom, len);
+  free(rom);
+  return ok;
+}
+
 void snescore_set_pad(uint16_t pad) {
   for (int i = 0; i < 12; i++) snes_setButtonState(g_snes, 1, i, (pad >> i) & 1);
 }

@@ -1,5 +1,5 @@
-// SNES baseline benchmark firmware (PlatformIO env "snesbench"): runs the
-// LakeSnes reference core as-is on the device over the windows in
+// SNES benchmark firmware (PlatformIO env "snesbench"): runs the yomogame
+// SNES core (src/snes) on the device over the windows in
 // tools/snes/bench/windows.txt, starting from the save states made by
 // tools/snes/bench/make_states.sh (embedded in flash) with the ROMs read from
 // SD /snes/. Per window it prints wall time per frame, the split between
@@ -8,6 +8,7 @@
 //
 // Output lines (115200 baud):
 //   RESULT <name> frames=N avg=..ms max=..ms fps=.. cpu=..ms ppu=..ms apu=..ms dma=..ms vhash=.. ahash=..
+//      ppu: obj=..ms bg=..ms win=..ms comp=..ms color=..ms   (the ppu total, split)
 #include <Arduino.h>
 #include <SD.h>
 #include <SPI.h>
@@ -17,7 +18,7 @@
 
 #include "../board.h"
 #include "../nes/hw_config.h"
-#include "lakesnes_prof.h"
+#include "core_prof.h"
 
 #define EMBED(sym) \
   extern const uint8_t _binary_tools_snes_bench_##sym##_start[]; \
@@ -44,6 +45,18 @@ static constexpr double kCyclesPerMs = 240000.0;
 static constexpr int kAudioPerFrame = 534;   // as tools/snes/snesrun.c
 
 static TFT_eSPI screen;
+
+// Core allocations (src/snes/snes_alloc.h): hot state in internal RAM,
+// falling back to PSRAM (and saying so) when it doesn't fit.
+extern "C" void* snes_alloc_fast(size_t n) {
+  void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (p) return p;
+  Serial.printf("   note: %u bytes fell back to PSRAM\n", (unsigned)n);
+  return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+extern "C" void* snes_alloc_slow(size_t n) {
+  return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
 
 // ---------------------------------------------------------------- crc32 (as snesrun.c)
 static uint32_t crc_table[256];
@@ -115,7 +128,7 @@ static void run_window(const Window& w) {
   uint8_t* rom = read_rom(w.rom, &len);
   if (!rom) { Serial.printf("ERROR %s: cannot read %s\n", w.name, w.rom); return; }
   Serial.printf("   %d bytes in %lu ms\n", len, millis() - t0);
-  if (!bench_load_rom(rom, len)) { Serial.printf("ERROR %s: ROM load failed\n", w.name); return; }
+  if (!snescore_load_owned(rom, len)) { Serial.printf("ERROR %s: ROM load failed\n", w.name); return; }
   if (!snescore_load_state(w.state, w.state_end - w.state)) {
     Serial.printf("ERROR %s: state load failed\n", w.name);
     return;
@@ -124,9 +137,9 @@ static void run_window(const Window& w) {
   Serial.printf("   psram free %u, internal free %u\n",
                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM), heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-  static uint16_t frame[SNESCORE_W * SNESCORE_H];
+  static uint16_t* frame = (uint16_t*)heap_caps_malloc(SNESCORE_W * SNESCORE_H * 2, MALLOC_CAP_SPIRAM);
   static int16_t audio[kAudioPerFrame * 2];
-  uint64_t total = 0, part[PROF_N] = {};
+  uint64_t total = 0, part[SNES_PROF_N] = {};
   uint32_t worst = 0, vhash = 0, ahash = 0;
   int ev = 0;
   uint16_t pad = 0;
@@ -143,10 +156,10 @@ static void run_window(const Window& w) {
     uint32_t dt = xthal_get_ccount() - c0;
     total += dt;
     if (dt > worst) worst = dt;
-    for (int i = 0; i < PROF_N; i++) part[i] += prof_acc[i];
+    for (int i = 0; i < SNES_PROF_N; i++) part[i] += prof_acc[i];
 
     int h = snescore_frame(frame);
-    uint32_t crc = crc32_update(0, frame, sizeof(frame));
+    uint32_t crc = crc32_update(0, frame, SNESCORE_W * SNESCORE_H * 2);
     vhash = crc32_update(vhash, &crc, sizeof(crc));
     snescore_samples(audio, kAudioPerFrame);
     ahash = crc32_update(ahash, audio, sizeof(audio));
@@ -161,11 +174,14 @@ static void run_window(const Window& w) {
   }
 
   double n = w.frames, avg = total / kCyclesPerMs / n;
+  auto ms = [&](int b) { return part[b] / kCyclesPerMs / n; };
   Serial.printf("RESULT %s frames=%d avg=%.2fms max=%.2fms fps=%.2f cpu=%.2fms ppu=%.2fms apu=%.2fms dma=%.2fms vhash=%08lx ahash=%08lx\n",
                 w.name, w.frames, avg, worst / kCyclesPerMs, 1000.0 / avg,
-                part[PROF_CPU] / kCyclesPerMs / n, part[PROF_PPU] / kCyclesPerMs / n,
-                part[PROF_APU] / kCyclesPerMs / n, part[PROF_DMA] / kCyclesPerMs / n,
-                (unsigned long)vhash, (unsigned long)ahash);
+                ms(SNES_PROF_CPU),
+                ms(SNES_PROF_PPU) + ms(SNES_PROF_OBJ) + ms(SNES_PROF_BG) + ms(SNES_PROF_WIN) + ms(SNES_PROF_COMP),
+                ms(SNES_PROF_APU), ms(SNES_PROF_DMA), (unsigned long)vhash, (unsigned long)ahash);
+  Serial.printf("   ppu: obj=%.2fms bg=%.2fms win=%.2fms comp=%.2fms color=%.2fms\n",
+                ms(SNES_PROF_OBJ), ms(SNES_PROF_BG), ms(SNES_PROF_WIN), ms(SNES_PROF_COMP), ms(SNES_PROF_PPU));
 }
 
 void setup() {
@@ -176,7 +192,9 @@ void setup() {
   screen.fillScreen(TFT_BLACK);
   digitalWrite(TFT_BL, HIGH);
 
-  Serial.println("snesbench: LakeSnes baseline");
+  Serial.println("snesbench: yomogame SNES core");
+  Serial.printf("   internal free %u, largest block %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   crc_init();
   if (!SD.begin(SD_CS, sd_spi_bus(), 10000000)) {
     Serial.printf("ERROR %s\n", sd_mount_error());
