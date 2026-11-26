@@ -9,6 +9,7 @@
 #include "snes.h"
 #include "statehandler.h"
 #include "snes_prof.h"
+#include "snes_alloc.h"
 
 // array for layer definitions per mode:
 //   0-7: mode 0-7; 8: mode 1 + l3prio; 9: mode 7 + extbg
@@ -315,7 +316,7 @@ static void ppu_initLuts(void) {
   lutReady = true;
 }
 
-static void ppu_buildWindows(Ppu* ppu) {
+SNES_HOT static void ppu_buildWindows(Ppu* ppu) {
   SNES_PROF_IN(SNES_PROF_WIN);
   for(int l = 0; l < 6; l++) {
     WindowLayer* w = &ppu->windowLayer[l];
@@ -328,7 +329,7 @@ static void ppu_buildWindows(Ppu* ppu) {
 
 // One 8-pixel strip of a non-hires, non-OPT BG layer, for tilemap position
 // (lx, ly) (both already & 0x3ff); writes pixels 0-7 in screen order.
-static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* val, uint8_t* prio) {
+SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* val, uint8_t* prio) {
   BgLayer* bg = &ppu->bgLayer[layer];
   int tileBits = bg->bigTiles ? 4 : 3;
   int tileHighBit = bg->bigTiles ? 0x200 : 0x100;
@@ -372,7 +373,7 @@ static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* val, uint
 
 // Fills bgVal/bgPrio[variant][layer] for line y. variant 1 is the sub screen
 // in modes 5/6 (the only case where main and sub sample differently).
-static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
+SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
   SNES_PROF_IN(SNES_PROF_BG);
   uint16_t* val = bgVal[variant][layer];
   uint8_t* prio = bgPrio[variant][layer];
@@ -469,7 +470,7 @@ static void ppu_initRanks(void) {
 
 // Composes the main (sub = 0) or sub (sub = 1) screen of line y into
 // scrPix/scrLayer[sub]: one pass per layer, keeping the lowest rank.
-static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
+SNES_HOT static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
   SNES_PROF_IN(SNES_PROF_COMP);
   uint16_t* pix = scrPix[sub];
   uint8_t* lay = scrLayer[sub];
@@ -529,7 +530,7 @@ static inline void ppu_pixelColor(Ppu* ppu, int actMode, int pixel, int layer, i
   }
 }
 
-void ppu_runLine(Ppu* ppu, int line) {
+SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
   // called for lines 1-224/239
   if(!lutReady) ppu_initLuts();
   if(!rankReady) ppu_initRanks();
@@ -764,7 +765,7 @@ static void ppu_calculateMode7Starts(Ppu* ppu, int y) {
   );
 }
 
-static int ppu_getPixelForMode7(Ppu* ppu, int x, int layer, bool priority) {
+SNES_HOT static int ppu_getPixelForMode7(Ppu* ppu, int x, int layer, bool priority) {
   uint8_t rx = ppu->m7xFlip ? 255 - x : x;
   int xPos = (ppu->m7startX + ppu->m7matrix[0] * rx) >> 8;
   int yPos = (ppu->m7startY + ppu->m7matrix[2] * rx) >> 8;
@@ -781,7 +782,7 @@ static int ppu_getPixelForMode7(Ppu* ppu, int x, int layer, bool priority) {
   return pixel;
 }
 
-static bool ppu_getWindowState(Ppu* ppu, int layer, int x) {
+SNES_HOT static bool ppu_getWindowState(Ppu* ppu, int layer, int x) {
   if(!ppu->windowLayer[layer].window1enabled && !ppu->windowLayer[layer].window2enabled) {
     return false;
   }
@@ -806,7 +807,7 @@ static bool ppu_getWindowState(Ppu* ppu, int layer, int x) {
   return false;
 }
 
-static void ppu_evaluateSprites(Ppu* ppu, int line) {
+SNES_HOT static void ppu_evaluateSprites(Ppu* ppu, int line) {
   SNES_PROF_IN(SNES_PROF_OBJ);
   // TODO: rectangular sprites, wierdness with sprites at -256
   uint8_t index = ppu->objPriority ? (ppu->oamAdr & 0xfe) : 0;

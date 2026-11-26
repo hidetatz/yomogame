@@ -12,12 +12,56 @@ void* snes_alloc_fast(size_t n);
 void* snes_alloc_slow(size_t n);
 #define SNES_ALLOC_FAST(n) snes_alloc_fast(n)
 #define SNES_ALLOC_SLOW(n) snes_alloc_slow(n)
+// Functions on the emulation's hot path. On the device they go to IRAM so
+// they don't compete for the flash instruction cache.
+#ifndef SNES_HOT
+#if defined(SNES_DEVICE_ALLOC) && defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define SNES_HOT IRAM_ATTR
+#else
+#define SNES_HOT
+#endif
+#endif
+
 #endif
 #ifndef SNES_ALLOC_FAST
 #define SNES_ALLOC_FAST(n) malloc(n)
+// Functions on the emulation's hot path. On the device they go to IRAM so
+// they don't compete for the flash instruction cache.
+#ifndef SNES_HOT
+#if defined(SNES_DEVICE_ALLOC) && defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define SNES_HOT IRAM_ATTR
+#else
+#define SNES_HOT
+#endif
+#endif
+
 #endif
 #ifndef SNES_ALLOC_SLOW
 #define SNES_ALLOC_SLOW(n) malloc(n)
+// Functions on the emulation's hot path. On the device they go to IRAM so
+// they don't compete for the flash instruction cache.
+#ifndef SNES_HOT
+#if defined(SNES_DEVICE_ALLOC) && defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define SNES_HOT IRAM_ATTR
+#else
+#define SNES_HOT
+#endif
+#endif
+
+#endif
+
+// Functions on the emulation's hot path. On the device they go to IRAM so
+// they don't compete for the flash instruction cache.
+#ifndef SNES_HOT
+#if defined(SNES_DEVICE_ALLOC) && defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define SNES_HOT IRAM_ATTR
+#else
+#define SNES_HOT
+#endif
 #endif
 
 #endif
