@@ -278,6 +278,7 @@ void ppu_handleVblank(Ppu* ppu) {
 
 void ppu_handleFrameStart(Ppu* ppu) {
   // called at (0, 0)
+  ppu->skipLines = ppu->skipNext;
   ppu->mosaicStartLine = 1;
   ppu->rangeOver = false;
   ppu->timeOver = false;
@@ -872,6 +873,10 @@ uint32_t ppu_asyncMarkFrame(Ppu* ppu) {
   return seq;
 }
 
+uint32_t ppu_asyncFramesDone(Ppu* ppu) {
+  return ppu_ringLoad(&ppu->async->framesDone);
+}
+
 void ppu_asyncWaitFrame(Ppu* ppu, uint32_t seq) {
   PpuAsync* a = ppu->async;
   while((int32_t) (ppu_ringLoad(&a->framesDone) - seq) < 0) {}
@@ -955,6 +960,7 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
   memset(ppu->objPixelBuffer, 0, sizeof(ppu->objPixelBuffer));
   ppu->objLineUsed = false;
   if(!ppu->forcedBlank) ppu_evaluateSprites(ppu, line - 1);
+  if(ppu->skipLines) return;
   if(ppu->async) {
     ppu_asyncPushLine(ppu, line);
   } else {

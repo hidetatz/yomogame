@@ -67,3 +67,7 @@ void snescore_async_worker(void* handle) { (void) handle; }
 int snescore_prev_frame(uint16_t* out) { (void) out; return 0; }
 const uint16_t* snescore_prev_frame_ref(int* h) { (void) h; return NULL; }
 uint8_t* snescore_sram(int* size) { *size = g_snes->cart->ramSize; return g_snes->cart->ram; }
+void snescore_skip_render(bool skip) { (void) skip; }
+bool snescore_render_idle(void) { return true; }
+bool snescore_frame_rendered(void) { return true; }
+const uint16_t* snescore_prev_frame_ready(int* h) { (void) h; return NULL; }

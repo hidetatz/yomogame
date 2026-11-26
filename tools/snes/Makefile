@@ -49,6 +49,11 @@ check-threaded: $(BUILD)/snesrun
 	SNESRUN_ARGS="-t -P" bench/bench.sh $(BUILD)/snesrun | tests/check.sh bench/golden.txt
 	SNESRUN_ARGS="-t -P" bench/windows.sh $(BUILD)/snesrun | tests/check.sh bench/window_golden.txt
 
+# Frame skipping (render every 2nd frame) draws exactly the reference's
+# frames for the frames it renders.
+check-skip: $(BUILD)/snesrun $(BUILD)/snesrun-ref
+	tests/skip_check.sh 2
+
 # Device benchmark windows, replayed from their save states on the host.
 windows: $(BUILD)/snesrun
 	bench/windows.sh $(BUILD)/snesrun | tee /dev/stderr | tests/check.sh bench/window_golden.txt
@@ -72,4 +77,4 @@ rename-header: $(YOMO_OBJ)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all check check-threaded bench windows golden rename-header clean
+.PHONY: all check check-threaded check-skip bench windows golden rename-header clean

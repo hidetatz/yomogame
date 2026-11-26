@@ -125,6 +125,13 @@ struct Ppu {
   uint16_t* field[2];
   // non-NULL: lines are rendered by another thread (ppu_asyncWorker)
   PpuAsync* async;
+  // frame skipping (snescore_skip_render): skipNext is the request, taken
+  // as skipLines at the start of each frame (ppu_handleFrameStart), so a
+  // frame is drawn or skipped as a whole even when snes_runFrame returns
+  // in its middle. Skipped lines aren't rendered (or queued); sprites are
+  // still evaluated, as their flags are CPU-visible.
+  bool skipNext;
+  bool skipLines;
   // sprite line buffers, filled by ppu_evaluateSprites; objLineUsed says
   // whether it put anything in them for the current line (the async line
   // snapshot leaves them out when not). Kept last before the big arrays,
@@ -165,6 +172,7 @@ void ppu_asyncDrain(Ppu* ppu);         // waits until every queued line is rende
 // wait until the worker has passed a mark.
 uint32_t ppu_asyncMarkFrame(Ppu* ppu);
 void ppu_asyncWaitFrame(Ppu* ppu, uint32_t seq);
+uint32_t ppu_asyncFramesDone(Ppu* ppu);   // last frame mark the worker has passed
 // Until released, before any line is queued for `field` (or the fields are
 // cleared), wait for frame `seq` and copy the field's first `rows` rows to
 // `copy`. Release says whether that copy happened.

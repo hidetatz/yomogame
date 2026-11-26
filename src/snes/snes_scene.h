@@ -464,6 +464,11 @@ class SnesScene : public Scene {
         // a few newer lines at the bottom. The emulation itself never
         // depends on the display.
         uint32_t t1 = micros();
+        // Automatic frame skipping: draw this frame only if the render core
+        // isn't more than one frame behind; otherwise it would hold the
+        // emulation up. (Emulation is the same either way; skipping applies
+        // from the frame's start, whole frames at a time.)
+        snescore_skip_render(!snescore_render_idle());
         trace("run", run_index_);
         snescore_run_frame();
         run_index_++;
@@ -471,7 +476,7 @@ class SnesScene : public Scene {
         uint32_t t2 = micros();
 
         int h = 0;
-        const uint16_t* frame = snescore_prev_frame_ref(&h);
+        const uint16_t* frame = snescore_prev_frame_ready(&h);   // never waits on the render core
         if (frame && !disp_busy_) {
           disp_src_ = frame;
           disp_h_ = h;
@@ -490,11 +495,13 @@ class SnesScene : public Scene {
         perf_[2] += t3 - t2;   // waiting for the render core (previous frame)
         perf_[3] += t4 - t3;   // audio
         perf_[4] += t5 - t4;   // SRAM + yield
+        perf_rendered_ += snescore_frame_rendered();
         log_perf();
       }
     }
 
     uint32_t perf_[5]{};
+    uint32_t perf_rendered_{0};
 
     uint32_t perf_start_us_{0};
     uint32_t perf_frames_{0};
@@ -506,8 +513,8 @@ class SnesScene : public Scene {
       if (now - perf_start_us_ < 5000000) return;
       float n = perf_frames_ - 1;
       float ms = (now - perf_start_us_) / 1000.0f / n;
-      Serial.printf("[snes] %.1f ms/frame (%.1f fps): input %.1f emu %.1f render-wait %.1f audio %.1f other %.1f\n",
-                    ms, 1000.0f / ms, perf_[0] / 1000.0f / n, perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n,
+      Serial.printf("[snes] %.1f ms/frame (%.1f fps, %.0f%% drawn): input %.1f emu %.1f render-wait %.1f audio %.1f other %.1f\n",
+                    ms, 1000.0f / ms, 100.0f * perf_rendered_ / n, perf_[0] / 1000.0f / n, perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n,
                     perf_[3] / 1000.0f / n, perf_[4] / 1000.0f / n);
 #ifdef SNES_AUTOSTART
       if (disp_frames_) Serial.printf("[snes]   display: %u frames shown, %.1f ms each, %d non-black pixels in one\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_, disp_lit_);
@@ -521,6 +528,7 @@ class SnesScene : public Scene {
 #endif
       disp_us_ = disp_frames_ = 0;
       memset(perf_, 0, sizeof(perf_));
+      perf_rendered_ = 0;
       perf_frames_ = 0;
     }
 

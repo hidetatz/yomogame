@@ -16,6 +16,9 @@
 //     -t              render PPU lines on a second thread (if the core can)
 //     -P              with -t: fetch each frame one frame late (pipelined,
 //                     as the device does); hashes must not change
+//     -k N            frame skipping: ask to render only frames whose number
+//                     is a multiple of N (taken at the frame's start); the
+//                     frames not drawn are left out of the CRC log and hash
 //
 // Input script: one "<frame> <buttons>" per line; the buttons are held from
 // that frame until the next line. Buttons: B Y SELECT START UP DOWN LEFT
@@ -195,7 +198,7 @@ static void usage(void) {
 int main(int argc, char** argv) {
   const char* rom_path = NULL, *crc_path = NULL, *audio_path = NULL;
   const char* load_path = NULL, *save_path = NULL;
-  int frames = 600, first = 0, save_at = -1;
+  int frames = 600, first = 0, save_at = -1, render_every = 1;
   bool quiet = false, threaded = false, pipelined = false;
   Snap snaps[64];
   int nsnaps = 0;
@@ -215,6 +218,7 @@ int main(int argc, char** argv) {
       case 'a': audio_path = v; break;
       case 'l': load_path = v; break;
       case 'f': first = atoi(v); break;
+      case 'k': render_every = atoi(v) > 0 ? atoi(v) : 1; break;
       case 's': {
         const char* colon = strchr(v, ':');
         if (!colon) usage();
@@ -270,6 +274,7 @@ int main(int argc, char** argv) {
     }
     while (ev < g_nevents && g_events[ev].frame <= f) pad = g_events[ev++].pad;
     snescore_set_pad(pad);
+    snescore_skip_render(f % render_every != 0);
 
     double t0 = now_ms();
     snescore_run_frame();
@@ -277,9 +282,12 @@ int main(int argc, char** argv) {
     total += dt;
     if (dt > worst) worst = dt;
 
+    bool rendered = snescore_frame_rendered();
     if (!pipelined) {
-      int h = snescore_frame(frame);
-      video_frame(f, frame, h, &vhash, crc_f, snaps, nsnaps, dt);
+      if (rendered) {
+        int h = snescore_frame(frame);
+        video_frame(f, frame, h, &vhash, crc_f, snaps, nsnaps, dt);
+      }
     } else {
       int h = snescore_prev_frame(frame);
       if (h) video_frame(f - 1, frame, h, &vhash, crc_f, snaps, nsnaps, prev_dt);
@@ -289,7 +297,7 @@ int main(int argc, char** argv) {
     ahash = crc32_update(ahash, audio, sizeof(audio));
     if (audio_f) fwrite(audio, sizeof(int16_t), AUDIO_PER_FRAME * 2, audio_f);
   }
-  if (pipelined && frames > 0) {
+  if (pipelined && frames > 0 && snescore_frame_rendered()) {
     int h = snescore_frame(frame);   // the last one
     video_frame(first + frames - 1, frame, h, &vhash, crc_f, snaps, nsnaps, prev_dt);
   }

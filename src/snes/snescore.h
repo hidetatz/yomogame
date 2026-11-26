@@ -46,6 +46,19 @@ bool snescore_load_state(const uint8_t* data, int len);
 // core can't. snescore_frame waits for the frame's lines.
 void* snescore_async_enable(void);
 void snescore_async_worker(void* handle);
+// Frame skipping: the next snescore_run_frame emulates but doesn't render
+// (the emulation itself is unchanged; the frame just isn't drawn, and with
+// async rendering snescore_prev_frame* return nothing for it).
+// snescore_render_idle: the render thread has at most one frame asked of it
+// still to finish (always true without async rendering) - a good time to
+// render the next.
+// The request takes effect at the next frame start, so a frame is drawn or
+// skipped as a whole; snescore_frame_rendered says whether the frame the
+// last snescore_run_frame ended in is drawn.
+void snescore_skip_render(bool skip);
+bool snescore_render_idle(void);
+bool snescore_frame_rendered(void);
+
 // Pipelined alternative to snescore_frame with async rendering: copies the
 // frame *before* the one just run (waiting only for that one), so the
 // worker can still be rendering the newest frame. Returns its height, or 0
@@ -55,6 +68,9 @@ int snescore_prev_frame(uint16_t* out);
 // The same without the copy: the frame's first *h rows (256 wide), valid
 // until the next snescore_run_frame; NULL if there is none.
 const uint16_t* snescore_prev_frame_ref(int* h);
+// The same without waiting: NULL (and the frame dropped) if it isn't drawn
+// yet - for frame skipping, where the emulation shouldn't wait on drawing.
+const uint16_t* snescore_prev_frame_ready(int* h);
 
 #ifdef __cplusplus
 }
