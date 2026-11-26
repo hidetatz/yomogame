@@ -74,6 +74,8 @@ static void ppu_evaluateSprites(Ppu* ppu, int line);
 static uint16_t ppu_getVramRemap(Ppu* ppu);
 
 static void ppu_asyncSync(Ppu* ppu);
+static void ppu_asyncGuardFlush(Ppu* ppu);
+static void ppu_asyncBeforeClear(Ppu* ppu);
 static void ppu_asyncPushWrite(Ppu* ppu, int type, int index, uint16_t value);
 
 Ppu* ppu_init(Snes* snes) {
@@ -186,6 +188,7 @@ void ppu_reset(Ppu* ppu) {
   ppu->countersLatched = false;
   ppu->ppu1openBus = 0;
   ppu->ppu2openBus = 0;
+  if(ppu->async) ppu_asyncBeforeClear(ppu);
   for(int i = 0; i < 2; i++) memset(ppu->field[i], 0, 256 * 239 * sizeof(uint16_t));
   if(ppu->async) ppu_asyncSync(ppu);
 }
@@ -394,10 +397,13 @@ SNES_HOT static void ppu_buildWindows(Ppu* ppu) {
   SNES_PROF_OUT();
 }
 
-// One 8-pixel strip of a non-hires, non-OPT BG layer, for tilemap position
-// (lx, ly) (both already & 0x3ff, lx at a strip start); writes entries for
-// screen pixels 0-7 of the strip.
-SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* out) {
+// One 8-pixel strip of a non-hires, non-OPT BG layer at tilemap position
+// (lx, ly) (both already & 0x3ff, lx at a strip start), decoded: pixel n
+// (screen order) is nibble n of lo, plus nibble n of hi << 4 for 8bpp; a
+// non-zero pixel's entry is base + pixel (base holds the priority bit).
+typedef struct { uint32_t lo, hi; uint32_t base; } BgStrip;
+
+static SNES_INLINE_ANY BgStrip ppu_bgDecode(Ppu* ppu, int layer, int lx, int ly) {
   BgLayer* bg = &ppu->bgLayer[layer];
   int tileBits = bg->bigTiles ? 4 : 3;
   int tileHighBit = bg->bigTiles ? 0x200 : 0x100;
@@ -417,34 +423,36 @@ SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* 
   int bitDepth = bitDepthsPerMode[ppu->mode][layer];
   if(ppu->mode == 0) paletteNum += 8 * layer;
   int base = bg->tileAdr + ((tileNum & 0x3ff) * 4 * bitDepth) + row;
-  int paletteBase = ((bitDepth > 4 ? 256 : bitDepth > 2 ? 16 : 4) * paletteNum) | prioBit;
+  BgStrip st;
+  st.base = ((bitDepth > 4 ? 256 : bitDepth > 2 ? 16 : 4) * paletteNum) | prioBit;
   // planar -> chunky: 8 pixels x 4 bits in one word per 4 bit planes
   const uint32_t* t = planeTab[hFlip];
   uint16_t pl1 = ppu->vram[base & 0x7fff];
-  uint32_t lo = t[pl1 & 0xff] | (t[pl1 >> 8] << 1);
+  st.lo = t[pl1 & 0xff] | (t[pl1 >> 8] << 1);
+  st.hi = 0;
   if(bitDepth > 2) {
     uint16_t pl2 = ppu->vram[(base + 8) & 0x7fff];
-    lo |= (t[pl2 & 0xff] << 2) | (t[pl2 >> 8] << 3);
+    st.lo |= (t[pl2 & 0xff] << 2) | (t[pl2 >> 8] << 3);
   }
   if(bitDepth > 4) {
     uint16_t pl3 = ppu->vram[(base + 16) & 0x7fff];
     uint16_t pl4 = ppu->vram[(base + 24) & 0x7fff];
-    uint32_t hi = t[pl3 & 0xff] | (t[pl3 >> 8] << 1) | (t[pl4 & 0xff] << 2) | (t[pl4 >> 8] << 3);
-    #pragma GCC unroll 8
-    for(int px = 0; px < 8; px++) {
-      int pixel = ((lo >> (px * 4)) & 0xf) | (((hi >> (px * 4)) & 0xf) << 4);
-      out[px] = pixel == 0 ? 0 : paletteBase + pixel;
-    }
-    return;
+    st.hi = t[pl3 & 0xff] | (t[pl3 >> 8] << 1) | (t[pl4 & 0xff] << 2) | (t[pl4 >> 8] << 3);
   }
-  if(lo == 0) {
+  return st;
+}
+
+// ppu_bgDecode written out as line entries for screen pixels 0-7 of the strip.
+SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* out) {
+  BgStrip st = ppu_bgDecode(ppu, layer, lx, ly);
+  if((st.lo | st.hi) == 0) {
     memset(out, 0, 8 * sizeof(uint16_t));
     return;
   }
   #pragma GCC unroll 8
   for(int px = 0; px < 8; px++) {
-    int pixel = (lo >> (px * 4)) & 0xf;
-    out[px] = pixel == 0 ? 0 : paletteBase + pixel;
+    int pixel = ((st.lo >> (px * 4)) & 0xf) | (((st.hi >> (px * 4)) & 0xf) << 4);
+    out[px] = pixel == 0 ? 0 : st.base + pixel;
   }
 }
 
@@ -513,58 +521,109 @@ SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
   SNES_PROF_OUT();
 }
 
-// Composes the main (sub = 0) or sub (sub = 1) screen of line y into
-// scrKey[sub]: one pass per layer, keeping the smallest key (lowest rank).
-SNES_HOT static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
+// Folds one line of BG entries into a screen's keys (smallest key wins).
+// Transparent pixels are skipped and keys only stored when they win: on the
+// device, stores cost more than the branches.
+SNES_HOT static void ppu_applyBgLine(uint32_t* key, const uint8_t* mask, const uint16_t* line, const uint32_t* kb) {
+  // entry bits 12-13 -> priority index 0 (prio 0), 1 (prio 1), 2/3 (any)
+  uint32_t kbe[4] = {kb[0], kb[1], kb[2], kb[2]};
+  if(mask) {
+    for(int x = 0; x < 256; x++) {
+      uint32_t e = line[x];
+      if(!(e & BGE_PIXEL) || mask[x]) continue;
+      uint32_t k = kbe[e >> 12] | (e & BGE_PIXEL);
+      if(k < key[x]) key[x] = k;
+    }
+  } else {
+    for(int x = 0; x < 256; x++) {
+      uint32_t e = line[x];
+      if(!(e & BGE_PIXEL)) continue;
+      uint32_t k = kbe[e >> 12] | (e & BGE_PIXEL);
+      if(k < key[x]) key[x] = k;
+    }
+  }
+}
+
+SNES_HOT static void ppu_applyObj(Ppu* ppu, uint32_t* key, const uint8_t* mask, const uint32_t* kb) {
+  const uint8_t* pix = ppu->objPixelBuffer;
+  const uint8_t* prio = ppu->objPriorityBuffer;
+  for(int x = 0; x < 256; x++) {
+    if(!pix[x] || (mask && mask[x])) continue;
+    uint32_t k = kb[prio[x] & 3] | pix[x];
+    if(k < key[x]) key[x] = k;
+  }
+}
+
+// BG layer straight into the keys of the screens it is on (keyS NULL if
+// not on the sub screen, keyM likewise), strip by strip, skipping fully
+// transparent strips. Only for the plain case: no mosaic, hires, OPT or
+// mode 7 (then ppu_renderBgLine + ppu_applyBgLine).
+SNES_HOT static void ppu_fusedBg(Ppu* ppu, int y, int layer, const uint32_t* kb,
+                                 uint32_t* keyM, const uint8_t* maskM, uint32_t* keyS, const uint8_t* maskS) {
+  SNES_PROF_IN(SNES_PROF_BG);
+  BgLayer* bg = &ppu->bgLayer[layer];
+  int sy = (y + bg->vScroll) & 0x3ff;
+  int lx = bg->hScroll & 0x3ff;
+  int off = lx & 7;
+  lx &= ~7;
+  for(int x = -off; x < 256; x += 8, lx = (lx + 8) & 0x3ff) {
+    BgStrip st = ppu_bgDecode(ppu, layer, lx, sy);
+    if((st.lo | st.hi) == 0) continue;
+    uint32_t kbase = kb[(st.base & BGE_PRIO) ? 1 : 0];
+    if(kbase == KEY_NONE) continue;
+    uint32_t kv = kbase | (st.base & BGE_PIXEL);   // + pixel: no carry out of the pixel bits
+    int p0 = x < 0 ? -x : 0, p1 = x > 248 ? 256 - x : 8;
+    for(int px = p0; px < p1; px++) {
+      uint32_t pixel = ((st.lo >> (px * 4)) & 0xf) | (((st.hi >> (px * 4)) & 0xf) << 4);
+      if(!pixel) continue;
+      uint32_t k = kv + pixel;
+      int X = x + px;
+      if(keyM && !(maskM && maskM[X]) && k < keyM[X]) keyM[X] = k;
+      if(keyS && !(maskS && maskS[X]) && k < keyS[X]) keyS[X] = k;
+    }
+  }
+  SNES_PROF_OUT();
+}
+
+// Composes line y's main screen (scrKey[0]) and, if needSub, sub screen
+// (scrKey[1]): one pass per layer, keeping per pixel the smallest key
+// (lowest rank in the mode's layer/priority list).
+SNES_HOT static void ppu_composeLine(Ppu* ppu, int y, int actMode, bool needSub) {
   SNES_PROF_IN(SNES_PROF_COMP);
-  uint32_t* key = scrKey[sub];
-  for(int x = 0; x < 256; x++) key[x] = KEY_BACKDROP;
-  int variant = sub && (ppu->mode == 5 || ppu->mode == 6) ? 1 : 0;
+  for(int x = 0; x < 256; x++) scrKey[0][x] = KEY_BACKDROP;
+  if(needSub) for(int x = 0; x < 256; x++) scrKey[1][x] = KEY_BACKDROP;
+  bool hires56 = ppu->mode == 5 || ppu->mode == 6;
+  bool plainMode = ppu->mode != 7 && ppu->mode != 2 && ppu->mode != 4 && !hires56;
   for(int curLayer = 0; curLayer < 5; curLayer++) {
     const uint8_t* rank = rankTab[actMode][curLayer];
     if((rank[0] & rank[1] & rank[2] & rank[3]) == 0xff) continue;   // not in this mode
     Layer* l = &ppu->layer[curLayer];
-    if(!(sub ? l->subScreenEnabled : l->mainScreenEnabled)) continue;
-    bool windowed = sub ? l->subScreenWindowed : l->mainScreenWindowed;
-    const uint8_t* mask = windowed && winUsed[curLayer] ? winMask[curLayer] : NULL;
+    bool onM = l->mainScreenEnabled, onS = needSub && l->subScreenEnabled;
+    if(!onM && !onS) continue;
+    const uint8_t* maskM = onM && l->mainScreenWindowed && winUsed[curLayer] ? winMask[curLayer] : NULL;
+    const uint8_t* maskS = onS && l->subScreenWindowed && winUsed[curLayer] ? winMask[curLayer] : NULL;
     // key base per priority index; absent (layer, priority) pairs never win
     uint32_t kb[4];
     for(int p = 0; p < 4; p++) {
       kb[p] = rank[p] == 0xff ? KEY_NONE : ((uint32_t) rank[p] << 16) | ((uint32_t) curLayer << 12);
     }
-    if(curLayer < 4) {
+    if(curLayer == 4) {
+      if(onM) ppu_applyObj(ppu, scrKey[0], maskM, kb);
+      if(onS) ppu_applyObj(ppu, scrKey[1], maskS, kb);
+      continue;
+    }
+    if(plainMode && !(ppu->bgLayer[curLayer].mosaicEnabled && ppu->mosaicSize > 1)) {
+      ppu_fusedBg(ppu, y, curLayer, kb, onM ? scrKey[0] : NULL, maskM, onS ? scrKey[1] : NULL, maskS);
+      continue;
+    }
+    for(int sub = 0; sub < 2; sub++) {
+      if(!(sub ? onS : onM)) continue;
+      int variant = sub && hires56 ? 1 : 0;
       if(!bgDone[variant][curLayer]) {
         ppu_renderBgLine(ppu, y, curLayer, variant);
         bgDone[variant][curLayer] = true;
       }
-      const uint16_t* line = bgLine[variant][curLayer] + BG_PAD;
-      // entry bits 12-13 -> priority index 0 (prio 0), 1 (prio 1), 2/3 (any)
-      uint32_t kbe[4] = {kb[0], kb[1], kb[2], kb[2]};
-      // (transparent pixels are skipped and keys only stored when they win:
-      // on the device, stores cost more than the branches)
-      if(mask) {
-        for(int x = 0; x < 256; x++) {
-          uint32_t e = line[x];
-          if(!(e & BGE_PIXEL) || mask[x]) continue;
-          uint32_t k = kbe[e >> 12] | (e & BGE_PIXEL);
-          if(k < key[x]) key[x] = k;
-        }
-      } else {
-        for(int x = 0; x < 256; x++) {
-          uint32_t e = line[x];
-          if(!(e & BGE_PIXEL)) continue;
-          uint32_t k = kbe[e >> 12] | (e & BGE_PIXEL);
-          if(k < key[x]) key[x] = k;
-        }
-      }
-    } else {
-      const uint8_t* pix = ppu->objPixelBuffer;
-      const uint8_t* prio = ppu->objPriorityBuffer;
-      for(int x = 0; x < 256; x++) {
-        if(!pix[x] || (mask && mask[x])) continue;
-        uint32_t k = kb[prio[x] & 3] | pix[x];
-        if(k < key[x]) key[x] = k;
-      }
+      ppu_applyBgLine(scrKey[sub], sub ? maskS : maskM, bgLine[variant][curLayer] + BG_PAD, kb);
     }
   }
   SNES_PROF_OUT();
@@ -591,15 +650,18 @@ SNES_HOT static void ppu_renderLine(Ppu* ppu, int line);
 // one consumer (ppu_asyncWorker) share a byte ring of 4-byte aligned records:
 //   PPU_REC_VRAM / PPU_REC_CGRAM: header (type | index << 8), value word
 //   PPU_REC_LINE: header (type | line << 8), then the register snapshot
+//   PPU_REC_FRAME: header, sequence number: every line before it is done
 //   PPU_REC_WRAP: rest of the ring unused, continue at offset 0
 // Positions are free-running byte counts; the consumer applies writes to its
 // own Ppu (shadow) in order, so each line sees VRAM/CGRAM as they were when
 // the emulation reached it.
 // ---------------------------------------------------------------------------
 
-enum { PPU_REC_VRAM = 1, PPU_REC_CGRAM = 2, PPU_REC_LINE = 3, PPU_REC_WRAP = 4 };
+enum { PPU_REC_VRAM = 1, PPU_REC_CGRAM = 2, PPU_REC_LINE = 3, PPU_REC_WRAP = 4, PPU_REC_FRAME = 5 };
 #define PPU_SNAP_BYTES ((offsetof(Ppu, cgram) + 3) & ~(size_t) 3)
-#define PPU_RING_BYTES (16 * 1024)
+// About a frame and a half of lines, so the emulation can run ahead through
+// the visible lines and the worker catch up during vblank.
+#define PPU_RING_BYTES (192 * 1024)
 
 struct PpuAsync {
   Ppu* ppu;           // the emulation's PPU
@@ -607,7 +669,15 @@ struct PpuAsync {
   uint8_t* ring;
   uint32_t head;      // written by the producer only
   uint32_t tail;      // written by the consumer only
+  uint32_t framesQueued; // producer: last PPU_REC_FRAME seq queued
+  uint32_t framesDone;   // consumer: last PPU_REC_FRAME seq reached
   bool shadowPalDirty;
+  // ppu_asyncGuard (producer side only)
+  const uint16_t* guardField;
+  uint32_t guardSeq;
+  uint16_t* guardCopy;
+  int guardRows;
+  bool guardCopied;
 };
 
 static inline uint32_t ppu_ringLoad(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
@@ -640,12 +710,58 @@ static void ppu_asyncPushWrite(Ppu* ppu, int type, int index, uint16_t value) {
   ppu_ringCommit(a, 8);
 }
 
+// A guarded field is about to change: save the guarded frame first.
+static void ppu_asyncGuardFlush(Ppu* ppu) {
+  PpuAsync* a = ppu->async;
+  ppu_asyncWaitFrame(ppu, a->guardSeq);
+  memcpy(a->guardCopy, a->guardField, (size_t) a->guardRows * 256 * sizeof(uint16_t));
+  a->guardField = NULL;
+  a->guardCopied = true;
+}
+
+static void ppu_asyncBeforeClear(Ppu* ppu) {
+  if(ppu->async->guardField) ppu_asyncGuardFlush(ppu);
+}
+
+void ppu_asyncGuard(Ppu* ppu, const uint16_t* field, uint32_t seq, uint16_t* copy, int rows) {
+  PpuAsync* a = ppu->async;
+  a->guardField = field;
+  a->guardSeq = seq;
+  a->guardCopy = copy;
+  a->guardRows = rows;
+  a->guardCopied = false;
+}
+
+bool ppu_asyncGuardRelease(Ppu* ppu) {
+  PpuAsync* a = ppu->async;
+  bool copied = a->guardCopied;
+  a->guardField = NULL;
+  a->guardCopied = false;
+  return copied;
+}
+
 static void ppu_asyncPushLine(Ppu* ppu, int line) {
   PpuAsync* a = ppu->async;
+  if(a->guardField == ppu->field[ppu->evenFrame ? 0 : 1]) ppu_asyncGuardFlush(ppu);
   uint32_t* r = (uint32_t*) ppu_ringReserve(a, 4 + PPU_SNAP_BYTES);
   r[0] = PPU_REC_LINE | (line << 8);
   memcpy(r + 1, ppu, offsetof(Ppu, cgram));
   ppu_ringCommit(a, 4 + PPU_SNAP_BYTES);
+}
+
+uint32_t ppu_asyncMarkFrame(Ppu* ppu) {
+  PpuAsync* a = ppu->async;
+  uint32_t seq = ++a->framesQueued;
+  uint32_t* r = (uint32_t*) ppu_ringReserve(a, 8);
+  r[0] = PPU_REC_FRAME;
+  r[1] = seq;
+  ppu_ringCommit(a, 8);
+  return seq;
+}
+
+void ppu_asyncWaitFrame(Ppu* ppu, uint32_t seq) {
+  PpuAsync* a = ppu->async;
+  while((int32_t) (ppu_ringLoad(&a->framesDone) - seq) < 0) {}
 }
 
 void ppu_asyncDrain(Ppu* ppu) {
@@ -667,8 +783,11 @@ PpuAsync* ppu_asyncEnable(Ppu* ppu) {
   PpuAsync* a = SNES_ALLOC_FAST(sizeof(PpuAsync));
   a->ppu = ppu;
   a->shadow = SNES_ALLOC_SLOW(sizeof(Ppu));
-  a->ring = SNES_ALLOC_FAST(PPU_RING_BYTES);
+  a->ring = SNES_ALLOC_SLOW(PPU_RING_BYTES);
   a->head = a->tail = 0;
+  a->framesQueued = a->framesDone = 0;
+  a->guardField = NULL;
+  a->guardCopied = false;
   ppu->async = a;
   ppu_asyncSync(ppu);
   return a;
@@ -700,6 +819,9 @@ SNES_HOT void ppu_asyncWorker(PpuAsync* a) {
       SNES_PROF_OUT();
       a->shadowPalDirty = sh->palDirty;
       used = 4 + PPU_SNAP_BYTES;
+    } else if(type == PPU_REC_FRAME) {
+      ppu_ringStore(&a->framesDone, r[1]);
+      used = 8;
     } else { // PPU_REC_WRAP
       used = PPU_RING_BYTES - tail % PPU_RING_BYTES;
     }
@@ -735,9 +857,8 @@ SNES_HOT static void ppu_renderLine(Ppu* ppu, int line) {
   bool hires = ppu->pseudoHires || ppu->mode == 5 || ppu->mode == 6;
   memset(bgDone, 0, sizeof(bgDone));
   ppu_buildWindows(ppu);
-  ppu_composeScreen(ppu, line, actMode, 0);
   bool needSub = ppu->addSubscreen || hires;
-  if(needSub) ppu_composeScreen(ppu, line, actMode, 1);
+  ppu_composeLine(ppu, line, actMode, needSub);
   const uint8_t* colorWin = winUsed[5] ? winMask[5] : NULL;
   const uint8_t* l5 = lut5[ppu->brightness & 15];
   const uint8_t* l6 = lut6[ppu->brightness & 15];

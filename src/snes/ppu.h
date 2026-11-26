@@ -155,5 +155,14 @@ const uint16_t* ppu_frame(Ppu* ppu, int* height);
 PpuAsync* ppu_asyncEnable(Ppu* ppu);   // returns the handle for the worker
 void ppu_asyncWorker(PpuAsync* a);      // never returns; run it on the other core
 void ppu_asyncDrain(Ppu* ppu);         // waits until every queued line is rendered
+// Pipelining: mark the end of a frame's lines (returns its sequence number);
+// wait until the worker has passed a mark.
+uint32_t ppu_asyncMarkFrame(Ppu* ppu);
+void ppu_asyncWaitFrame(Ppu* ppu, uint32_t seq);
+// Until released, before any line is queued for `field` (or the fields are
+// cleared), wait for frame `seq` and copy the field's first `rows` rows to
+// `copy`. Release says whether that copy happened.
+void ppu_asyncGuard(Ppu* ppu, const uint16_t* field, uint32_t seq, uint16_t* copy, int rows);
+bool ppu_asyncGuardRelease(Ppu* ppu);
 
 #endif

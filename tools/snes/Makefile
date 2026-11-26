@@ -42,11 +42,12 @@ check: $(BUILD)/snesrun
 bench: $(BUILD)/snesrun
 	bench/bench.sh $(BUILD)/snesrun | tee /dev/stderr | tests/check.sh bench/golden.txt
 
-# The same three checks with PPU lines rendered on a second thread.
+# The same three checks with PPU lines rendered on a second thread and the
+# output fetched one frame late (as on the device).
 check-threaded: $(BUILD)/snesrun
-	SNESRUN_ARGS=-t tests/suite.sh $(BUILD)/snesrun | tests/check.sh
-	SNESRUN_ARGS=-t bench/bench.sh $(BUILD)/snesrun | tests/check.sh bench/golden.txt
-	SNESRUN_ARGS=-t bench/windows.sh $(BUILD)/snesrun | tests/check.sh bench/window_golden.txt
+	SNESRUN_ARGS="-t -P" tests/suite.sh $(BUILD)/snesrun | tests/check.sh
+	SNESRUN_ARGS="-t -P" bench/bench.sh $(BUILD)/snesrun | tests/check.sh bench/golden.txt
+	SNESRUN_ARGS="-t -P" bench/windows.sh $(BUILD)/snesrun | tests/check.sh bench/window_golden.txt
 
 # Device benchmark windows, replayed from their save states on the host.
 windows: $(BUILD)/snesrun

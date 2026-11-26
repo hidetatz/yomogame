@@ -43,6 +43,15 @@ bool snescore_load_state(const uint8_t* data, int len);
 // core can't. snescore_frame waits for the frame's lines.
 void* snescore_async_enable(void);
 void snescore_async_worker(void* handle);
+// Pipelined alternative to snescore_frame with async rendering: copies the
+// frame *before* the one just run (waiting only for that one), so the
+// worker can still be rendering the newest frame. Returns its height, or 0
+// if there is none (first frame, already fetched, or not async). Fetch the
+// last frame with snescore_frame, which also ends the pipelining.
+int snescore_prev_frame(uint16_t* out);
+// The same without the copy: the frame's first *h rows (256 wide), valid
+// until the next snescore_run_frame; NULL if there is none.
+const uint16_t* snescore_prev_frame_ref(int* h);
 
 #ifdef __cplusplus
 }

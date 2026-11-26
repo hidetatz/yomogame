@@ -47,6 +47,7 @@ static constexpr double kCyclesPerMs = 240000.0;
 static constexpr int kAudioPerFrame = 534;   // as tools/snes/snesrun.c
 
 static TFT_eSPI screen;
+static bool async;   // PPU lines render on core 0, output fetched pipelined
 
 // Core allocations (src/snes/snes_alloc.h): hot state in internal RAM,
 // falling back to PSRAM (and saying so) when it doesn't fit. The big structs
@@ -95,6 +96,15 @@ static uint32_t crc32_update(uint32_t crc, const void* data, size_t len) {
   crc = ~crc;
   while (len--) crc = crc_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
   return ~crc;
+}
+
+// One frame into the video hash, as snesrun.c: the CRC of the full
+// 256 x SNESCORE_H frame with the rows below h black.
+static uint32_t hash_frame(uint32_t vhash, const uint16_t* rows, int h) {
+  static const uint16_t black[SNESCORE_W] = {};
+  uint32_t crc = crc32_update(0, rows, (size_t)SNESCORE_W * h * 2);
+  for (int y = h; y < SNESCORE_H; y++) crc = crc32_update(crc, black, sizeof(black));
+  return crc32_update(vhash, &crc, sizeof(crc));
 }
 
 // ---------------------------------------------------------------- input script (as snesrun.c)
@@ -166,6 +176,7 @@ static void run_window(const Window& w) {
   uint64_t render0[SNES_PROF_N];
   memcpy(render0, prof_acc0, sizeof(render0));
   uint32_t worst = 0, vhash = 0, ahash = 0;
+  uint64_t wait = 0;
   int ev = 0;
   uint16_t pad = 0;
 
@@ -179,25 +190,40 @@ static void run_window(const Window& w) {
     prof_begin();
     snescore_run_frame();
     prof_end();
-    uint32_t dt = xthal_get_ccount() - c0;
-    total += dt;
-    if (dt > worst) worst = dt;
     for (int i = 0; i < SNES_PROF_N; i++) part[i] += prof_acc[i];
     for (int i = 0; i < SNES_CNT_N; i++) count[i] += snes_prof_count[i];
-
-    int h = snescore_frame(frame);
-    uint32_t crc = crc32_update(0, frame, SNESCORE_W * SNESCORE_H * 2);
-    vhash = crc32_update(vhash, &crc, sizeof(crc));
+    // Pipelined: the frame before this one (the render core may still be
+    // drawing this one); the window's last frame is fetched after the loop.
+    // Waiting for the render core counts toward the frame time.
+    uint32_t c1 = xthal_get_ccount();
+    int h = 0;
+    const uint16_t* shown = nullptr;
+    if (async) {
+      shown = snescore_prev_frame_ref(&h);
+    } else {
+      h = snescore_frame(frame);
+      shown = frame;
+    }
+    uint32_t c2 = xthal_get_ccount();
+    uint32_t dt = c2 - c1 + (c1 - c0);
+    wait += c2 - c1;
+    total += dt;
+    if (dt > worst) worst = dt;
+    if (shown) vhash = hash_frame(vhash, shown, h);
     snescore_samples(audio, kAudioPerFrame);
     ahash = crc32_update(ahash, audio, sizeof(audio));
 
-    if ((f - w.first) % 10 == 0) {
+    if (shown && (f - w.first) % 10 == 0) {
       screen.setSwapBytes(true);
-      screen.pushImage((SCREEN_W - SNESCORE_W) / 2, (SCREEN_H - h) / 2, SNESCORE_W, h, frame);
+      screen.pushImage((SCREEN_W - SNESCORE_W) / 2, (SCREEN_H - h) / 2, SNESCORE_W, h, const_cast<uint16_t*>(shown));
     }
     if ((f - w.first + 1) % 60 == 0)
       Serial.printf("   frame %d: avg %.1f ms\n", f + 1, total / kCyclesPerMs / (f - w.first + 1));
     vTaskDelay(1);
+  }
+  if (async) {
+    int h = snescore_frame(frame);
+    vhash = hash_frame(vhash, frame, h);
   }
 
   double n = w.frames, avg = total / kCyclesPerMs / n;
@@ -212,6 +238,7 @@ static void run_window(const Window& w) {
                 per(SNES_CNT_OPCODE), per(SNES_CNT_READ), per(SNES_CNT_WRITE), per(SNES_CNT_IDLE),
                 per(SNES_CNT_SLOWREAD), per(SNES_CNT_SLOWWRITE), per(SNES_CNT_FULLSTEP), per(SNES_CNT_SPCOP));
   auto ms0 = [&](int b) { return (prof_acc0[b] - render0[b]) / kCyclesPerMs / n; };
+  Serial.printf("   waiting for core0 at frame end: %.2fms\n", wait / kCyclesPerMs / n);
   Serial.printf("   core0 render: total=%.2fms bg=%.2fms win=%.2fms comp=%.2fms color=%.2fms\n",
                 ms0(SNES_PROF_PPU) + ms0(SNES_PROF_BG) + ms0(SNES_PROF_WIN) + ms0(SNES_PROF_COMP),
                 ms0(SNES_PROF_BG), ms0(SNES_PROF_WIN), ms0(SNES_PROF_COMP), ms0(SNES_PROF_PPU));
@@ -240,6 +267,7 @@ void setup() {
   // worker spins waiting for lines, so core 0's idle-task watchdog is off;
   // at priority 1 the system tasks there (USB CDC etc.) still preempt it.
   if (void* h = snescore_async_enable()) {
+    async = true;
     disableCore0WDT();
     xTaskCreatePinnedToCore([](void* h) { snescore_async_worker(h); }, "ppu", 4096, h, 1, nullptr, 0);
     Serial.println("   PPU lines render on core 0");

@@ -13,6 +13,8 @@
 //                     `-l x -f F` resumes the same run at frame F
 //     -q              no per-run summary on stdout (just the final hash)
 //     -t              render PPU lines on a second thread (if the core can)
+//     -P              with -t: fetch each frame one frame late (pipelined,
+//                     as the device does); hashes must not change
 //
 // Input script: one "<frame> <buttons>" per line; the buttons are held from
 // that frame until the next line. Buttons: B Y SELECT START UP DOWN LEFT
@@ -148,6 +150,18 @@ static void load_input(const char* path) {
 // ---------------------------------------------------------------- main
 typedef struct { int frame; const char* path; } Snap;
 
+// Folds one output frame into the video hash, CRC log and snapshots.
+static void video_frame(int f, const uint16_t* frame, int h, uint32_t* vhash, FILE* crc_f,
+                        const Snap* snaps, int nsnaps) {
+  uint32_t crc = crc32_update(0, frame, SNESCORE_W * SNESCORE_H * sizeof(uint16_t));
+  *vhash = crc32_update(*vhash, &crc, sizeof(crc));
+  if (crc_f) fprintf(crc_f, "%d %08x\n", f, crc);
+  for (int s = 0; s < nsnaps; s++) {
+    if (snaps[s].frame == f && !write_png(snaps[s].path, frame, SNESCORE_W, h))
+      fprintf(stderr, "failed to write %s\n", snaps[s].path);
+  }
+}
+
 static double now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -181,7 +195,7 @@ int main(int argc, char** argv) {
   const char* rom_path = NULL, *crc_path = NULL, *audio_path = NULL;
   const char* load_path = NULL, *save_path = NULL;
   int frames = 600, first = 0, save_at = -1;
-  bool quiet = false, threaded = false;
+  bool quiet = false, threaded = false, pipelined = false;
   Snap snaps[64];
   int nsnaps = 0;
 
@@ -190,6 +204,7 @@ int main(int argc, char** argv) {
     if (a[0] != '-') { rom_path = a; continue; }
     if (strcmp(a, "-q") == 0) { quiet = true; continue; }
     if (strcmp(a, "-t") == 0) { threaded = true; continue; }
+    if (strcmp(a, "-P") == 0) { pipelined = true; continue; }
     if (i + 1 >= argc) usage();
     const char* v = argv[++i];
     switch (a[1]) {
@@ -260,17 +275,20 @@ int main(int argc, char** argv) {
     total += dt;
     if (dt > worst) worst = dt;
 
-    int h = snescore_frame(frame);
-    uint32_t crc = crc32_update(0, frame, sizeof(frame));
-    vhash = crc32_update(vhash, &crc, sizeof(crc));
-    if (crc_f) fprintf(crc_f, "%d %08x\n", f, crc);
+    if (!pipelined) {
+      int h = snescore_frame(frame);
+      video_frame(f, frame, h, &vhash, crc_f, snaps, nsnaps);
+    } else {
+      int h = snescore_prev_frame(frame);
+      if (h) video_frame(f - 1, frame, h, &vhash, crc_f, snaps, nsnaps);
+    }
     snescore_samples(audio, AUDIO_PER_FRAME);
     ahash = crc32_update(ahash, audio, sizeof(audio));
     if (audio_f) fwrite(audio, sizeof(int16_t), AUDIO_PER_FRAME * 2, audio_f);
-    for (int s = 0; s < nsnaps; s++) {
-      if (snaps[s].frame == f && !write_png(snaps[s].path, frame, SNESCORE_W, h))
-        fprintf(stderr, "failed to write %s\n", snaps[s].path);
-    }
+  }
+  if (pipelined && frames > 0) {
+    int h = snescore_frame(frame);   // the last one
+    video_frame(first + frames - 1, frame, h, &vhash, crc_f, snaps, nsnaps);
   }
   if (crc_f) fclose(crc_f);
   if (audio_f) fclose(audio_f);

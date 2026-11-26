@@ -64,3 +64,5 @@ bool snescore_load_state(const uint8_t* data, int len) {
 
 void* snescore_async_enable(void) { return NULL; }
 void snescore_async_worker(void* handle) { (void) handle; }
+int snescore_prev_frame(uint16_t* out) { (void) out; return 0; }
+const uint16_t* snescore_prev_frame_ref(int* h) { (void) h; return NULL; }

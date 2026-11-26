@@ -160,4 +160,9 @@ void* snes_alloc_slow(size_t n);
 #endif
 #endif
 
+// Inline everywhere when the compiler agrees (static helpers within a file).
+#ifndef SNES_INLINE_ANY
+#define SNES_INLINE_ANY __attribute__((always_inline)) inline
+#endif
+
 #endif
