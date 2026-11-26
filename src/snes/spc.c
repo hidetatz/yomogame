@@ -71,7 +71,7 @@ void spc_handleState(Spc* spc, StateHandler* sh) {
   sh_handleWords(sh, &spc->pc, NULL);
 }
 
-void spc_runOpcode(Spc* spc) {
+SNES_HOT void spc_runOpcode(Spc* spc) {
   if(spc->resetWanted) {
     // based on 6502, brk without writes
     spc->resetWanted = false;
@@ -455,7 +455,7 @@ static void spc_dec(Spc* spc, uint16_t adr) {
   spc_setZN(spc, val);
 }
 
-static void spc_doOpcode(Spc* spc, uint8_t opcode) {
+SNES_HOT static void spc_doOpcode(Spc* spc, uint8_t opcode) {
   switch(opcode) {
     case 0x00: { // nop imp
       spc_read(spc, spc->pc);

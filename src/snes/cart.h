@@ -30,6 +30,9 @@ void cart_handleState(Cart* cart, StateHandler* sh);
 void cart_load(Cart* cart, int type, uint8_t* rom, int romSize, int ramSize); // loads rom, sets up ram buffer
 bool cart_handleBattery(Cart* cart, bool save, uint8_t* data, int* size); // saves/loads ram
 uint8_t cart_read(Cart* cart, uint8_t bank, uint16_t adr);
+// Pointer to the ROM byte cart_read would return for (bank, adr), or NULL if
+// that address isn't plain ROM (SRAM, open bus).
+uint8_t* cart_romPtr(Cart* cart, uint8_t bank, uint16_t adr);
 void cart_write(Cart* cart, uint8_t bank, uint16_t adr, uint8_t val);
 
 #endif

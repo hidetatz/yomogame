@@ -6,6 +6,7 @@
 #include <stdbool.h>
 
 #include "dsp.h"
+#include "snes_alloc.h"
 #include "apu.h"
 #include "statehandler.h"
 
@@ -182,7 +183,7 @@ void dsp_handleState(Dsp* dsp, StateHandler* sh) {
   sh_handleByteArray(sh, dsp->ram, 0x80);
 }
 
-void dsp_cycle(Dsp* dsp) {
+SNES_HOT void dsp_cycle(Dsp* dsp) {
   dsp->sampleOutL = 0;
   dsp->sampleOutR = 0;
   dsp->echoOutL = 0;

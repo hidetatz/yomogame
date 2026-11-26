@@ -105,6 +105,34 @@ void cart_write(Cart* cart, uint8_t bank, uint16_t adr, uint8_t val) {
   }
 }
 
+uint8_t* cart_romPtr(Cart* cart, uint8_t bank, uint16_t adr) {
+  // same precedence as cart_readLorom/Hirom/ExHirom
+  switch(cart->type) {
+    case 1: {
+      if(((bank >= 0x70 && bank < 0x7e) || bank >= 0xf0) && adr < 0x8000 && cart->ramSize > 0) return NULL;
+      uint8_t b = bank & 0x7f;
+      if(adr >= 0x8000 || b >= 0x40) return &cart->rom[((b << 15) | (adr & 0x7fff)) & (cart->romSize - 1)];
+      return NULL;
+    }
+    case 2: {
+      uint8_t b = bank & 0x7f;
+      if(b < 0x40 && adr >= 0x6000 && adr < 0x8000 && cart->ramSize > 0) return NULL;
+      if(adr >= 0x8000 || b >= 0x40) return &cart->rom[(((b & 0x3f) << 16) | adr) & (cart->romSize - 1)];
+      return NULL;
+    }
+    case 3: {
+      if((bank & 0x7f) < 0x40 && adr >= 0x6000 && adr < 0x8000 && cart->ramSize > 0) return NULL;
+      bool secondHalf = bank < 0x80;
+      uint8_t b = bank & 0x7f;
+      if(adr >= 0x8000 || b >= 0x40) {
+        return &cart->rom[(((b & 0x3f) << 16) | (secondHalf ? 0x400000 : 0) | adr) & (cart->romSize - 1)];
+      }
+      return NULL;
+    }
+  }
+  return NULL;
+}
+
 static uint8_t cart_readLorom(Cart* cart, uint8_t bank, uint16_t adr) {
   if(((bank >= 0x70 && bank < 0x7e) || bank >= 0xf0) && adr < 0x8000 && cart->ramSize > 0) {
     // banks 70-7e and f0-ff, adr 0000-7fff

@@ -209,6 +209,7 @@ bool snes_loadState(Snes* snes, uint8_t* data, int size) {
   }
   // load data
   snes_handleState(snes, sh);
+  snes_buildMemMap(snes);
   // finish
   sh_free(sh);
   return true;

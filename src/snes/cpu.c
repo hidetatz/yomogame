@@ -6,6 +6,7 @@
 #include <stdbool.h>
 
 #include "cpu.h"
+#include "snes.h"   // direct calls to the bus (no handler pointers)
 #include "snes_alloc.h"
 #include "statehandler.h"
 
@@ -81,7 +82,7 @@ void cpu_handleState(Cpu* cpu, StateHandler* sh) {
   sh_handleWords(sh, &cpu->a, &cpu->x, &cpu->y, &cpu->sp, &cpu->pc, &cpu->dp, NULL);
 }
 
-void cpu_runOpcode(Cpu* cpu) {
+SNES_HOT void cpu_runOpcode(Cpu* cpu) {
   if(cpu->resetWanted) {
     cpu->resetWanted = false;
     // reset: brk/interrupt without writes
@@ -134,19 +135,19 @@ void cpu_setIrq(Cpu* cpu, bool state) {
 }
 
 static uint8_t cpu_read(Cpu* cpu, uint32_t adr) {
-  return cpu->read(cpu->mem, adr);
+  return snes_cpuRead(cpu->mem, adr);
 }
 
 static void cpu_write(Cpu* cpu, uint32_t adr, uint8_t val) {
-  cpu->write(cpu->mem, adr, val);
+  snes_cpuWrite(cpu->mem, adr, val);
 }
 
 static void cpu_idle(Cpu* cpu) {
-  cpu->idle(cpu->mem, false);
+  snes_cpuIdle(cpu->mem, false);
 }
 
 static void cpu_idleWait(Cpu* cpu) {
-  cpu->idle(cpu->mem, true);
+  snes_cpuIdle(cpu->mem, true);
 }
 
 static void cpu_checkInt(Cpu* cpu) {
@@ -794,7 +795,7 @@ static void cpu_trb(Cpu* cpu, uint32_t low, uint32_t high) {
   }
 }
 
-static void cpu_doOpcode(Cpu* cpu, uint8_t opcode) {
+SNES_HOT static void cpu_doOpcode(Cpu* cpu, uint8_t opcode) {
   switch(opcode) {
     case 0x00: { // brk imm(s)
       cpu_readOpcode(cpu);

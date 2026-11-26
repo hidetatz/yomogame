@@ -64,11 +64,20 @@ struct Snes {
   // misc
   bool fastMem;
   uint8_t openBus;
+  // fast memory map (snes_buildMemMap), indexed by 24-bit address >> 13
+  // (bank, 8KB page). Pages whose every access is a plain WRAM/ROM byte get
+  // a pointer to the page; anything else (I/O, SRAM, open bus) is NULL and
+  // takes the full snes_read/snes_write path.
+  // (allocated apart from this struct: one large block fragments internal RAM)
+  uint8_t** readMap;     // [256 * 8]
+  uint8_t** writeMap;    // [256 * 8], WRAM only
+  uint8_t* accessTime;   // [256 * 8]: 6/8/12, 0x80 = "6 if fastMem else 8", 0 = mixed page
 };
 
 Snes* snes_init(void);
 void snes_free(Snes* snes);
 void snes_reset(Snes* snes, bool hard);
+void snes_buildMemMap(Snes* snes);
 void snes_handleState(Snes* snes, StateHandler* sh);
 void snes_runFrame(Snes* snes);
 // used by dma, cpu

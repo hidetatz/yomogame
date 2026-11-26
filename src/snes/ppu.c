@@ -278,8 +278,12 @@ void ppu_handleFrameStart(Ppu* ppu) {
 #define PRIO_ANY 0xff   // mode 7 BG1 ignores the priority it is asked for
 
 // Per-line scratch, shared by the single PPU instance.
-static uint16_t bgVal[2][4][256];    // [variant][layer]: pixel (0 = transparent)
-static uint8_t bgPrio[2][4][256];    // tile priority bit, or PRIO_ANY
+// [variant][layer]: pixel (0 = transparent) and its tile priority bit (or
+// PRIO_ANY), for x = 0-255 at index BG_PAD + x. The pads let whole 8-pixel
+// strips be written at any scroll offset.
+#define BG_PAD 8
+static uint16_t bgVal[2][4][BG_PAD + 256 + BG_PAD];
+static uint8_t bgPrio[2][4][BG_PAD + 256 + BG_PAD];
 static bool bgDone[2][4];
 static uint8_t winMask[6][256];      // window state per layer (5 = color window)
 static bool winUsed[6];
@@ -364,6 +368,7 @@ SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* 
     uint16_t pl4 = ppu->vram[(base + 24) & 0x7fff];
     hi = t[pl3 & 0xff] | (t[pl3 >> 8] << 1) | (t[pl4 & 0xff] << 2) | (t[pl4 >> 8] << 3);
   }
+  #pragma GCC unroll 8
   for(int px = 0; px < 8; px++) {
     int pixel = ((lo >> (px * 4)) & 0xf) | (((hi >> (px * 4)) & 0xf) << 4);
     val[px] = pixel == 0 ? 0 : paletteBase + pixel;
@@ -375,8 +380,8 @@ SNES_HOT static void ppu_bgStrip(Ppu* ppu, int layer, int lx, int ly, uint16_t* 
 // in modes 5/6 (the only case where main and sub sample differently).
 SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
   SNES_PROF_IN(SNES_PROF_BG);
-  uint16_t* val = bgVal[variant][layer];
-  uint8_t* prio = bgPrio[variant][layer];
+  uint16_t* val = bgVal[variant][layer] + BG_PAD;
+  uint8_t* prio = bgPrio[variant][layer] + BG_PAD;
   BgLayer* bg = &ppu->bgLayer[layer];
   bool mosaic = bg->mosaicEnabled && ppu->mosaicSize > 1;
   int mode = ppu->mode;
@@ -403,16 +408,11 @@ SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
   if(!hires && !opt) {
     int sy = (ly + bg->vScroll) & 0x3ff;
     int lx = bg->hScroll & 0x3ff;
-    uint16_t sv[8];
-    uint8_t sp[8];
-    for(int x = 0; x < 256;) {
-      int off = lx & 7;
-      ppu_bgStrip(ppu, layer, lx & ~7, sy, sv, sp);
-      for(int k = off; k < 8 && x < 256; k++, x++) {
-        val[x] = sv[k];
-        prio[x] = sp[k];
-      }
-      lx = (lx + 8 - off) & 0x3ff;
+    int off = lx & 7;
+    lx &= ~7;
+    for(int x = -off; x < 256; x += 8) {
+      ppu_bgStrip(ppu, layer, lx, sy, val + x, prio + x);
+      lx = (lx + 8) & 0x3ff;
     }
     if(mosaic) {
       for(int x = 0; x < 256; x++) {
@@ -491,8 +491,8 @@ SNES_HOT static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
         ppu_renderBgLine(ppu, y, curLayer, variant);
         bgDone[variant][curLayer] = true;
       }
-      const uint16_t* val = bgVal[variant][curLayer];
-      const uint8_t* prio = bgPrio[variant][curLayer];
+      const uint16_t* val = bgVal[variant][curLayer] + BG_PAD;
+      const uint8_t* prio = bgPrio[variant][curLayer] + BG_PAD;
       for(int x = 0; x < 256; x++) {
         if(!val[x] || (mask && mask[x])) continue;
         uint8_t r = rank[prio[x] == PRIO_ANY ? 2 : prio[x]];
@@ -577,43 +577,66 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
     return;
   }
 
+  // per-line decisions, by color window state [w] and main layer (0-6)
+  bool clipTab[2], mathTab[2][7];
+  for(int w = 0; w < 2; w++) {
+    clipTab[w] = ppu->clipMode == 3 || (ppu->clipMode == 2 && w) || (ppu->clipMode == 1 && !w);
+    bool prevent = ppu->preventMathMode == 3 || (ppu->preventMathMode == 2 && w) || (ppu->preventMathMode == 1 && !w);
+    for(int l = 0; l < 7; l++) mathTab[w][l] = l < 6 && ppu->mathEnabled[l] && !prevent;
+  }
+  bool direct[4];
+  for(int l = 0; l < 4; l++) direct[l] = ppu->directColor && bitDepthsPerMode[actMode][l] == 8;
+  const bool addSub = ppu->addSubscreen, subtract = ppu->subtractColor, half = ppu->halfColor;
+  const int fr = ppu->fixedColorR, fg = ppu->fixedColorG, fb = ppu->fixedColorB;
+  const uint16_t* cgram = ppu->cgram;
+
   for(int x = 0; x < 256; x++) {
     int r, g, b, r2 = 0, g2 = 0, b2 = 0;
     int mainLayer = scrLayer[0][x];
-    ppu_pixelColor(ppu, actMode, scrPix[0][x], mainLayer, &r, &g, &b);
-    if(mainLayer == 4 && scrPix[0][x] < 0xc0) mainLayer = 6; // sprites with palette color < 0xc0
-    bool colorWindowState = colorWin && colorWin[x];
-    if(
-      ppu->clipMode == 3 ||
-      (ppu->clipMode == 2 && colorWindowState) ||
-      (ppu->clipMode == 1 && !colorWindowState)
-    ) {
+    int pv = scrPix[0][x];
+    if(mainLayer < 4 && direct[mainLayer]) {
+      ppu_pixelColor(ppu, actMode, pv, mainLayer, &r, &g, &b);
+    } else {
+      uint16_t color = cgram[pv & 0xff];
+      r = color & 0x1f;
+      g = (color >> 5) & 0x1f;
+      b = (color >> 10) & 0x1f;
+    }
+    if(mainLayer == 4 && pv < 0xc0) mainLayer = 6; // sprites with palette color < 0xc0
+    int w = colorWin ? colorWin[x] : 0;
+    if(clipTab[w]) {
       r = 0;
       g = 0;
       b = 0;
     }
     int secondLayer = 5; // backdrop
-    bool mathEnabled = mainLayer < 6 && ppu->mathEnabled[mainLayer] && !(
-      ppu->preventMathMode == 3 ||
-      (ppu->preventMathMode == 2 && colorWindowState) ||
-      (ppu->preventMathMode == 1 && !colorWindowState)
-    );
-    if((mathEnabled && ppu->addSubscreen) || hires) {
+    bool mathEnabled = mathTab[w][mainLayer];
+    if((mathEnabled && addSub) || hires) {
       secondLayer = scrLayer[1][x];
-      ppu_pixelColor(ppu, actMode, scrPix[1][x], secondLayer, &r2, &g2, &b2);
-      if(secondLayer == 4 && scrPix[1][x] < 0xc0) secondLayer = 6;
+      int sv = scrPix[1][x];
+      if(secondLayer < 4 && direct[secondLayer]) {
+        ppu_pixelColor(ppu, actMode, sv, secondLayer, &r2, &g2, &b2);
+      } else {
+        uint16_t color = cgram[sv & 0xff];
+        r2 = color & 0x1f;
+        g2 = (color >> 5) & 0x1f;
+        b2 = (color >> 10) & 0x1f;
+      }
+      if(secondLayer == 4 && sv < 0xc0) secondLayer = 6;
     }
     if(mathEnabled) {
-      if(ppu->subtractColor) {
-        r -= (ppu->addSubscreen && secondLayer != 5) ? r2 : ppu->fixedColorR;
-        g -= (ppu->addSubscreen && secondLayer != 5) ? g2 : ppu->fixedColorG;
-        b -= (ppu->addSubscreen && secondLayer != 5) ? b2 : ppu->fixedColorB;
+      bool useSub = addSub && secondLayer != 5;
+      int ar = useSub ? r2 : fr, ag = useSub ? g2 : fg, ab = useSub ? b2 : fb;
+      if(subtract) {
+        r -= ar;
+        g -= ag;
+        b -= ab;
       } else {
-        r += (ppu->addSubscreen && secondLayer != 5) ? r2 : ppu->fixedColorR;
-        g += (ppu->addSubscreen && secondLayer != 5) ? g2 : ppu->fixedColorG;
-        b += (ppu->addSubscreen && secondLayer != 5) ? b2 : ppu->fixedColorB;
+        r += ar;
+        g += ag;
+        b += ab;
       }
-      if(ppu->halfColor && (secondLayer != 5 || !ppu->addSubscreen)) {
+      if(half && (secondLayer != 5 || !addSub)) {
         r >>= 1;
         g >>= 1;
         b >>= 1;

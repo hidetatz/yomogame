@@ -6,6 +6,7 @@
 #include <stdbool.h>
 
 #include "apu.h"
+#include "snes_alloc.h"
 #include "snes.h"
 #include "spc.h"
 #include "dsp.h"
@@ -70,7 +71,7 @@ void apu_handleState(Apu* apu, StateHandler* sh) {
   dsp_handleState(apu->dsp, sh);
 }
 
-int apu_runCycles(Apu* apu, int wantedCycles) {
+SNES_HOT int apu_runCycles(Apu* apu, int wantedCycles) {
   int runCycles = 0;
   uint32_t startCycles = apu->cycles;
   while(runCycles < wantedCycles) {
@@ -81,7 +82,7 @@ int apu_runCycles(Apu* apu, int wantedCycles) {
   return runCycles;
 }
 
-static void apu_cycle(Apu* apu) {
+SNES_HOT static void apu_cycle(Apu* apu) {
   if((apu->cycles & 0x1f) == 0) {
     // every 32 cycles
     dsp_cycle(apu->dsp);
@@ -197,19 +198,19 @@ void apu_write(Apu* apu, uint16_t adr, uint8_t val) {
   apu->ram[adr] = val;
 }
 
-uint8_t apu_spcRead(void* mem, uint16_t adr) {
+SNES_HOT uint8_t apu_spcRead(void* mem, uint16_t adr) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
   return apu_read(apu, adr);
 }
 
-void apu_spcWrite(void* mem, uint16_t adr, uint8_t val) {
+SNES_HOT void apu_spcWrite(void* mem, uint16_t adr, uint8_t val) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
   apu_write(apu, adr, val);
 }
 
-void apu_spcIdle(void* mem, bool waiting) {
+SNES_HOT void apu_spcIdle(void* mem, bool waiting) {
   Apu* apu = (Apu*) mem;
   apu_cycle(apu);
 }
