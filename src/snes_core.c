@@ -11,6 +11,11 @@
 #define SNES_DEVICE_ALLOC 1
 #define SNES_UNITY 1
 
+// The opcode switches (cpu.c, spc.c) as jump tables, not compare trees:
+// ESP-IDF builds without them by default (tables live in flash, unusable
+// from IRAM while the cache is off), which only matters for ISRs.
+#pragma GCC optimize("jump-tables")
+
 #include "snes/snes_rename.h"   // no clashes with the NES core's apu_*/ppu_*
 
 #include "snes/cpu.c"

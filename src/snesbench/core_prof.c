@@ -14,6 +14,11 @@
 // one translation unit: lets SNES_INLINE (snes_alloc.h) force the bus path inline
 #define SNES_UNITY 1
 
+// The opcode switches (cpu.c, spc.c) as jump tables, not compare trees:
+// ESP-IDF builds without them by default (tables live in flash, unusable
+// from IRAM while the cache is off), which only matters for ISRs.
+#pragma GCC optimize("jump-tables")
+
 #include "core_prof.h"
 
 uint32_t prof_acc[SNES_PROF_N];   // emulation core, per frame (reset by the caller)

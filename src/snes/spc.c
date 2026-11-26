@@ -27,7 +27,7 @@ static uint16_t spc_pullWord(Spc* spc);
 static void spc_pushWord(Spc* spc, uint16_t value);
 static uint16_t spc_readWord(Spc* spc, uint16_t adrl, uint16_t adrh);
 static void spc_writeWord(Spc* spc, uint16_t adrl, uint16_t adrh, uint16_t value);
-static void spc_doOpcode(Spc* spc, uint8_t opcode);
+static SNES_INLINE void spc_doOpcode(Spc* spc, uint8_t opcode);
 
 // addressing modes and opcode functions not declared, only used after defintions
 
@@ -73,7 +73,9 @@ void spc_handleState(Spc* spc, StateHandler* sh) {
   sh_handleWords(sh, &spc->pc, NULL);
 }
 
-SNES_HOT void spc_runOpcode(Spc* spc) {
+// (not SNES_HOT: it is inlined into apu_runCycles; the out-of-line copy is for
+// debugging only)
+SNES_INLINE void spc_runOpcode(Spc* spc) {
   if(spc->resetWanted) {
     // based on 6502, brk without writes
     spc->resetWanted = false;
@@ -458,7 +460,7 @@ static void spc_dec(Spc* spc, uint16_t adr) {
   spc_setZN(spc, val);
 }
 
-SNES_HOT static void spc_doOpcode(Spc* spc, uint8_t opcode) {
+SNES_HOT static SNES_INLINE void spc_doOpcode(Spc* spc, uint8_t opcode) {
   switch(opcode) {
     case 0x00: { // nop imp
       spc_read(spc, spc->pc);

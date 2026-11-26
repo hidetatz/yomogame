@@ -155,15 +155,20 @@ void snes_handleState(Snes* snes, StateHandler* sh) {
   cart_handleState(snes->cart, sh);
 }
 
-void snes_runFrame(Snes* snes) {
+SNES_HOT void snes_runFrame(Snes* snes) {
   // TODO: improve handling of dma's that take up entire vblank / frame
-  // run until we are starting a new frame (leaving vblank)
-  while(snes->inVblank) {
-    cpu_runOpcode(snes->cpu);
-  }
-  // then run until we are at vblank, or we end up at next frame (DMA caused vblank to be skipped)
-  uint32_t frame = snes->frames;
-  while(!snes->inVblank && frame == snes->frames) {
+  // Run until we are starting a new frame (leaving vblank), then until we
+  // are at vblank, or we end up at next frame (DMA caused vblank to be
+  // skipped). One loop with one call site, so the opcode interpreter can be
+  // inlined here once (SNES_INLINE: fewer call levels, see snes_alloc.h).
+  bool started = false;
+  uint32_t frame = 0;
+  for(;;) {
+    if(!started && !snes->inVblank) {
+      started = true;
+      frame = snes->frames;
+    }
+    if(started && (snes->inVblank || frame != snes->frames)) break;
     cpu_runOpcode(snes->cpu);
   }
   snes_catchupApu(snes); // catch up the apu after running

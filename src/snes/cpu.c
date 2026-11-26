@@ -29,7 +29,7 @@ static void cpu_pushWord(Cpu* cpu, uint16_t value, bool intCheck);
 static uint16_t cpu_readWord(Cpu* cpu, uint32_t adrl, uint32_t adrh, bool intCheck);
 static void cpu_writeWord(Cpu* cpu, uint32_t adrl, uint32_t adrh, uint16_t value, bool reversed, bool intCheck);
 static void cpu_doInterrupt(Cpu* cpu);
-static void cpu_doOpcode(Cpu* cpu, uint8_t opcode);
+static SNES_INLINE void cpu_doOpcode(Cpu* cpu, uint8_t opcode);
 
 // addressing modes and opcode functions not declared, only used after defintions
 
@@ -83,7 +83,9 @@ void cpu_handleState(Cpu* cpu, StateHandler* sh) {
   sh_handleWords(sh, &cpu->a, &cpu->x, &cpu->y, &cpu->sp, &cpu->pc, &cpu->dp, NULL);
 }
 
-SNES_HOT void cpu_runOpcode(Cpu* cpu) {
+// (not SNES_HOT: it is inlined into snes_runFrame; the out-of-line copy is for
+// debugging and the benchmark only)
+SNES_INLINE void cpu_runOpcode(Cpu* cpu) {
   if(cpu->resetWanted) {
     cpu->resetWanted = false;
     // reset: brk/interrupt without writes
@@ -797,7 +799,7 @@ static void cpu_trb(Cpu* cpu, uint32_t low, uint32_t high) {
   }
 }
 
-SNES_HOT static void cpu_doOpcode(Cpu* cpu, uint8_t opcode) {
+SNES_HOT static SNES_INLINE void cpu_doOpcode(Cpu* cpu, uint8_t opcode) {
   switch(opcode) {
     case 0x00: { // brk imm(s)
       cpu_readOpcode(cpu);
