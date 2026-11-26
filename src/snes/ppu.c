@@ -312,6 +312,16 @@ static bool lutReady;
 // (CGRAM written, state loaded, reset) or the brightness changes.
 static uint16_t pal565[256];
 static int palBrightness = -1;
+// CGRAM unpacked to r | g << 10 | b << 20 (color math works on all three
+// channels at once in these 10-bit fields), built alongside pal565.
+static uint32_t pal10[256];
+#define F10_LOW5 0x01f07c1fu   // bits 0-4 of each field
+#define F10_BIT5 0x02008020u   // bit 5 of each field
+#define F10_32 F10_BIT5        // 32 in each field
+
+static inline uint32_t ppu_pack10(int r, int g, int b) {
+  return (uint32_t) r | ((uint32_t) g << 10) | ((uint32_t) b << 20);
+}
 
 static void ppu_initLuts(void) {
   for(int b = 0; b < 16; b++) {
@@ -341,6 +351,7 @@ static void ppu_updatePalette(Ppu* ppu) {
   for(int i = 0; i < 256; i++) {
     uint16_t c = ppu->cgram[i];
     pal565[i] = (l5[c & 0x1f] << 11) | (l6[(c >> 5) & 0x1f] << 5) | l5[(c >> 10) & 0x1f];
+    pal10[i] = ppu_pack10(c & 0x1f, (c >> 5) & 0x1f, (c >> 10) & 0x1f);
   }
   palBrightness = bri;
   ppu->palDirty = false;
@@ -495,8 +506,6 @@ SNES_HOT static void ppu_renderBgLine(Ppu* ppu, int y, int layer, int variant) {
   SNES_PROF_OUT();
 }
 
-static inline uint32_t minu32(uint32_t a, uint32_t b) { return a < b ? a : b; }
-
 // Composes the main (sub = 0) or sub (sub = 1) screen of line y into
 // scrKey[sub]: one pass per layer, keeping the smallest key (lowest rank).
 SNES_HOT static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
@@ -524,25 +533,30 @@ SNES_HOT static void ppu_composeScreen(Ppu* ppu, int y, int actMode, int sub) {
       const uint16_t* line = bgLine[variant][curLayer] + BG_PAD;
       // entry bits 12-13 -> priority index 0 (prio 0), 1 (prio 1), 2/3 (any)
       uint32_t kbe[4] = {kb[0], kb[1], kb[2], kb[2]};
+      // (transparent pixels are skipped and keys only stored when they win:
+      // on the device, stores cost more than the branches)
       if(mask) {
         for(int x = 0; x < 256; x++) {
           uint32_t e = line[x];
-          uint32_t k = (e & BGE_PIXEL) && !mask[x] ? kbe[e >> 12] | (e & BGE_PIXEL) : KEY_NONE;
-          key[x] = minu32(key[x], k);
+          if(!(e & BGE_PIXEL) || mask[x]) continue;
+          uint32_t k = kbe[e >> 12] | (e & BGE_PIXEL);
+          if(k < key[x]) key[x] = k;
         }
       } else {
         for(int x = 0; x < 256; x++) {
           uint32_t e = line[x];
-          uint32_t k = (e & BGE_PIXEL) ? kbe[e >> 12] | (e & BGE_PIXEL) : KEY_NONE;
-          key[x] = minu32(key[x], k);
+          if(!(e & BGE_PIXEL)) continue;
+          uint32_t k = kbe[e >> 12] | (e & BGE_PIXEL);
+          if(k < key[x]) key[x] = k;
         }
       }
     } else {
       const uint8_t* pix = ppu->objPixelBuffer;
       const uint8_t* prio = ppu->objPriorityBuffer;
       for(int x = 0; x < 256; x++) {
-        uint32_t k = pix[x] && !(mask && mask[x]) ? kb[prio[x] & 3] | pix[x] : KEY_NONE;
-        key[x] = minu32(key[x], k);
+        if(!pix[x] || (mask && mask[x])) continue;
+        uint32_t k = kb[prio[x] & 3] | pix[x];
+        if(k < key[x]) key[x] = k;
       }
     }
   }
@@ -613,6 +627,7 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
   }
 
   // per-line decisions, by color window state [w] and main layer (0-6)
+  ppu_updatePalette(ppu);
   bool clipTab[2], mathTab[2][7];
   for(int w = 0; w < 2; w++) {
     clipTab[w] = ppu->clipMode == 3 || (ppu->clipMode == 2 && w) || (ppu->clipMode == 1 && !w);
@@ -620,70 +635,59 @@ SNES_HOT void ppu_runLine(Ppu* ppu, int line) {
     for(int l = 0; l < 7; l++) mathTab[w][l] = l < 6 && ppu->mathEnabled[l] && !prevent;
   }
   const bool addSub = ppu->addSubscreen, subtract = ppu->subtractColor, half = ppu->halfColor;
-  const int fr = ppu->fixedColorR, fg = ppu->fixedColorG, fb = ppu->fixedColorB;
-  const uint16_t* cgram = ppu->cgram;
+  const uint32_t fixed = ppu_pack10(ppu->fixedColorR, ppu->fixedColorG, ppu->fixedColorB);
 
   for(int x = 0; x < 256; x++) {
-    int r, g, b, r2 = 0, g2 = 0, b2 = 0;
     uint32_t k = mainKey[x];
     int mainLayer = (k >> 12) & 0xf;
     int pv = k & BGE_PIXEL;
+    uint32_t c;
     if(direct[mainLayer]) {
+      int r, g, b;
       ppu_pixelColor(ppu, actMode, pv, mainLayer, &r, &g, &b);
+      c = ppu_pack10(r, g, b);
     } else {
-      uint16_t color = cgram[pv & 0xff];
-      r = color & 0x1f;
-      g = (color >> 5) & 0x1f;
-      b = (color >> 10) & 0x1f;
+      c = pal10[pv & 0xff];
     }
     if(mainLayer == 4 && pv < 0xc0) mainLayer = 6; // sprites with palette color < 0xc0
     int w = colorWin ? colorWin[x] : 0;
-    if(clipTab[w]) {
-      r = 0;
-      g = 0;
-      b = 0;
-    }
-    int secondLayer = 5; // backdrop
+    if(clipTab[w]) c = 0;
     bool mathEnabled = mathTab[w][mainLayer];
-    if((mathEnabled && addSub) || hires) {
-      uint32_t sk = subKey[x];
-      secondLayer = (sk >> 12) & 0xf;
-      int sv = sk & BGE_PIXEL;
-      if(direct[secondLayer]) {
-        ppu_pixelColor(ppu, actMode, sv, secondLayer, &r2, &g2, &b2);
-      } else {
-        uint16_t color = cgram[sv & 0xff];
-        r2 = color & 0x1f;
-        g2 = (color >> 5) & 0x1f;
-        b2 = (color >> 10) & 0x1f;
-      }
-      if(secondLayer == 4 && sv < 0xc0) secondLayer = 6;
-    }
     if(mathEnabled) {
-      bool useSub = addSub && secondLayer != 5;
-      int ar = useSub ? r2 : fr, ag = useSub ? g2 : fg, ab = useSub ? b2 : fb;
+      int secondLayer = 5; // backdrop
+      uint32_t c2 = 0;
+      if(addSub) {
+        uint32_t sk = subKey[x];
+        secondLayer = (sk >> 12) & 0xf;
+        int sv = sk & BGE_PIXEL;
+        if(direct[secondLayer]) {
+          int r, g, b;
+          ppu_pixelColor(ppu, actMode, sv, secondLayer, &r, &g, &b);
+          c2 = ppu_pack10(r, g, b);
+        } else {
+          c2 = pal10[sv & 0xff];
+        }
+      }
+      uint32_t a = (addSub && secondLayer != 5) ? c2 : fixed;
+      bool halve = half && (secondLayer != 5 || !addSub);
+      // per field, as LakeSnes: r +/- a, halved (arithmetic shift), clamped to 0-31
       if(subtract) {
-        r -= ar;
-        g -= ag;
-        b -= ab;
+        uint32_t t = c + F10_32 - a;                      // r - a + 32, in 1-63
+        uint32_t ge = t & F10_BIT5;                       // fields where r - a >= 0
+        uint32_t keep = ge - (ge >> 5);                   // 0x1f in those fields
+        uint32_t v = t & F10_LOW5;                        // r - a where >= 0
+        c = (halve ? (v >> 1) & F10_LOW5 : v) & keep;
       } else {
-        r += ar;
-        g += ag;
-        b += ab;
+        uint32_t t = c + a;                               // 0-62
+        if(halve) {
+          c = (t >> 1) & F10_LOW5;
+        } else {
+          uint32_t ge = t & F10_BIT5;                     // fields that overflowed 31
+          c = (t | (ge - (ge >> 5))) & F10_LOW5;
+        }
       }
-      if(half && (secondLayer != 5 || !addSub)) {
-        r >>= 1;
-        g >>= 1;
-        b >>= 1;
-      }
-      if(r > 31) r = 31;
-      if(g > 31) g = 31;
-      if(b > 31) b = 31;
-      if(r < 0) r = 0;
-      if(g < 0) g = 0;
-      if(b < 0) b = 0;
     }
-    out[x] = (l5[r] << 11) | (l6[g] << 5) | l5[b];
+    out[x] = (l5[c & 0x1f] << 11) | (l6[(c >> 10) & 0x1f] << 5) | l5[(c >> 20) & 0x1f];
   }
 }
 

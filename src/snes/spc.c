@@ -7,6 +7,7 @@
 
 #include "spc.h"
 #include "snes_alloc.h"
+#include "snes_prof.h"
 #include "statehandler.h"
 
 static uint8_t spc_read(Spc* spc, uint16_t adr);
@@ -90,6 +91,7 @@ SNES_HOT void spc_runOpcode(Spc* spc) {
     return;
   }
   uint8_t opcode = spc_readOpcode(spc);
+  SNES_PROF_COUNT(SNES_CNT_SPCOP);
   spc_doOpcode(spc, opcode);
 }
 

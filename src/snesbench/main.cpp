@@ -8,6 +8,7 @@
 //
 // Output lines (115200 baud):
 //   RESULT <name> frames=N avg=..ms max=..ms fps=.. cpu=..ms ppu=..ms apu=..ms dma=..ms vhash=.. ahash=..
+//      per frame: opcodes=.. reads=.. ...                      (CPU-side event counts)
 //      ppu: obj=..ms bg=..ms win=..ms comp=..ms color=..ms   (the ppu total, split)
 #include <Arduino.h>
 #include <SD.h>
@@ -160,7 +161,7 @@ static void run_window(const Window& w) {
 
   static uint16_t* frame = (uint16_t*)heap_caps_malloc(SNESCORE_W * SNESCORE_H * 2, MALLOC_CAP_SPIRAM);
   static int16_t audio[kAudioPerFrame * 2];
-  uint64_t total = 0, part[SNES_PROF_N] = {};
+  uint64_t total = 0, part[SNES_PROF_N] = {}, count[SNES_CNT_N] = {};
   uint32_t worst = 0, vhash = 0, ahash = 0;
   int ev = 0;
   uint16_t pad = 0;
@@ -170,6 +171,7 @@ static void run_window(const Window& w) {
     snescore_set_pad(pad);
 
     memset(prof_acc, 0, sizeof(prof_acc));
+    memset(snes_prof_count, 0, sizeof(snes_prof_count));
     uint32_t c0 = xthal_get_ccount();
     prof_begin();
     snescore_run_frame();
@@ -178,6 +180,7 @@ static void run_window(const Window& w) {
     total += dt;
     if (dt > worst) worst = dt;
     for (int i = 0; i < SNES_PROF_N; i++) part[i] += prof_acc[i];
+    for (int i = 0; i < SNES_CNT_N; i++) count[i] += snes_prof_count[i];
 
     int h = snescore_frame(frame);
     uint32_t crc = crc32_update(0, frame, SNESCORE_W * SNESCORE_H * 2);
@@ -201,6 +204,10 @@ static void run_window(const Window& w) {
                 ms(SNES_PROF_CPU),
                 ms(SNES_PROF_PPU) + ms(SNES_PROF_OBJ) + ms(SNES_PROF_BG) + ms(SNES_PROF_WIN) + ms(SNES_PROF_COMP),
                 ms(SNES_PROF_APU), ms(SNES_PROF_DMA), (unsigned long)vhash, (unsigned long)ahash);
+  auto per = [&](int c) { return (double)count[c] / n; };
+  Serial.printf("   per frame: opcodes=%.0f reads=%.0f writes=%.0f idles=%.0f slowreads=%.0f slowwrites=%.0f fullsteps=%.0f spcops=%.0f\n",
+                per(SNES_CNT_OPCODE), per(SNES_CNT_READ), per(SNES_CNT_WRITE), per(SNES_CNT_IDLE),
+                per(SNES_CNT_SLOWREAD), per(SNES_CNT_SLOWWRITE), per(SNES_CNT_FULLSTEP), per(SNES_CNT_SPCOP));
   Serial.printf("   ppu: obj=%.2fms bg=%.2fms win=%.2fms comp=%.2fms color=%.2fms\n",
                 ms(SNES_PROF_OBJ), ms(SNES_PROF_BG), ms(SNES_PROF_WIN), ms(SNES_PROF_COMP), ms(SNES_PROF_PPU));
 }
@@ -224,6 +231,8 @@ void setup() {
   if (!snescore_init()) { Serial.println("ERROR core init"); return; }
   Serial.printf("   arena left %u, internal free %u\n", (unsigned)arena_left, heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
   for (const Window& w : kWindows) run_window(w);
+  Serial.println("== micro (cycles per call)");
+  bench_micro([](const char* name, double c) { Serial.printf("MICRO %s: %.1f\n", name, c); });
   Serial.println("DONE");
 }
 

@@ -8,6 +8,7 @@
 #include "cpu.h"
 #include "snes.h"   // direct calls to the bus (no handler pointers)
 #include "snes_alloc.h"
+#include "snes_prof.h"
 #include "statehandler.h"
 
 static uint8_t cpu_read(Cpu* cpu, uint32_t adr);
@@ -122,6 +123,7 @@ SNES_HOT void cpu_runOpcode(Cpu* cpu) {
     cpu_doInterrupt(cpu);
   } else {
     uint8_t opcode = cpu_readOpcode(cpu);
+    SNES_PROF_COUNT(SNES_CNT_OPCODE);
     cpu_doOpcode(cpu, opcode);
   }
 }

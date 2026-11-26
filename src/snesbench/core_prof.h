@@ -14,6 +14,7 @@ extern "C" {
 extern uint32_t prof_acc[SNES_PROF_N];
 void prof_begin(void);
 void prof_end(void);
+void bench_micro(void (*print)(const char* name, double cycles));
 
 #ifdef __cplusplus
 }

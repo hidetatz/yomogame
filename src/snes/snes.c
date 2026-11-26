@@ -8,6 +8,7 @@
 
 #include "snes.h"
 #include "snes_alloc.h"
+#include "snes_prof.h"
 #include "cpu.h"
 #include "apu.h"
 #include "spc.h"
@@ -237,6 +238,7 @@ void snes_syncCycles(Snes* snes, bool start, int syncCycles) {
 }
 
 SNES_HOT static void snes_runCycle(Snes* snes) {
+  SNES_PROF_COUNT(SNES_CNT_FULLSTEP);
   snes->plainLimit = 0;
   snes->cycles += 2;
   // check for h/v timer irq's
@@ -617,8 +619,21 @@ static inline bool snes_dmaPending(Snes* snes) {
 
 SNES_HOT void snes_cpuIdle(void* mem, bool waiting) {
   Snes* snes = (Snes*) mem;
+  SNES_PROF_COUNT(SNES_CNT_IDLE);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, 6);
   snes_runCycles(snes, 6);
+  if(!waiting) return;
+  // WAI/STP: the CPU would come straight back for another 6-cycle idle until
+  // an interrupt is wanted. Take those idles in one go while they stay in
+  // the current plain run (no event, no DMA, no DRAM refresh crossing).
+  Cpu* cpu = snes->cpu;
+  while(
+    !cpu->irqWanted && !cpu->nmiWanted && !snes_dmaPending(snes) &&
+    snes->hPos + 6 <= snes->plainLimit && !(snes->hPos < 536 && snes->hPos + 6 >= 536)
+  ) {
+    SNES_PROF_COUNT(SNES_CNT_IDLE);
+    snes_plainSteps(snes, 3);
+  }
 }
 
 // WRAM byte for adr, or NULL: banks 7e/7f, and 0000-1fff of the system
@@ -632,13 +647,17 @@ static inline uint8_t* snes_wramPtr(Snes* snes, uint32_t adr) {
 
 SNES_HOT uint8_t snes_cpuRead(void* mem, uint32_t adr) {
   Snes* snes = (Snes*) mem;
+  SNES_PROF_COUNT(SNES_CNT_READ);
   int cycles = snes_getAccessTime(snes, adr);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, cycles);
   snes_runCycles(snes, cycles);
   uint8_t* p = snes_wramPtr(snes, adr);
   if(!p) {
     uint8_t* rom = snes->romMap[(adr >> 15) & 0x1ff];
-    if(!rom) return snes_read(snes, adr);
+    if(!rom) {
+      SNES_PROF_COUNT(SNES_CNT_SLOWREAD);
+      return snes_read(snes, adr);
+    }
     p = &rom[adr & 0x7fff];
   }
   snes->openBus = *p;
@@ -647,6 +666,7 @@ SNES_HOT uint8_t snes_cpuRead(void* mem, uint32_t adr) {
 
 SNES_HOT void snes_cpuWrite(void* mem, uint32_t adr, uint8_t val) {
   Snes* snes = (Snes*) mem;
+  SNES_PROF_COUNT(SNES_CNT_WRITE);
   int cycles = snes_getAccessTime(snes, adr);
   if(snes_dmaPending(snes)) dma_handleDma(snes->dma, cycles);
   snes_runCycles(snes, cycles);
@@ -656,6 +676,7 @@ SNES_HOT void snes_cpuWrite(void* mem, uint32_t adr, uint8_t val) {
     snes->openBus = val;
     return;
   }
+  SNES_PROF_COUNT(SNES_CNT_SLOWWRITE);
   snes_write(snes, adr, val);
 }
 
