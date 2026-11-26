@@ -13,6 +13,9 @@
 #include <freertos/stream_buffer.h>
 
 #include <TFT_eSPI.h>
+#include <driver/spi_master.h>
+#include <driver/gpio.h>
+#include <soc/soc.h>
 
 #include <audio.h>
 #include <input.h>
@@ -73,10 +76,17 @@ extern "C" void* snes_realloc_slow(void* p, size_t n) {
 namespace yomogame {
 namespace snes {
 
+// spi_master pre-transfer callback (ISR) for the LCD: D/C from t->user,
+// 0 = command, 1 = data. (A plain static function: IRAM_ATTR on an inline
+// class member trips the linker's literal placement.)
+static void IRAM_ATTR snes_lcd_pre_cb(spi_transaction_t* t) {
+  gpio_set_level((gpio_num_t)TFT_DC, (int)(intptr_t)t->user);
+}
+
 // Pick a .sfc/.smc ROM from SD /snes/, then run the SNES core (src/snes):
 // emulation on a core-1 task, PPU lines rendered by a worker on core 0
 // (snescore_async_*), frames shown one frame late (snescore_prev_frame_ref)
-// by a core-0 display task.
+// by a core-0 display task that sends them to the LCD with DMA.
 //
 // Buttons: yomogame has A, B, START, SELECT and the d-pad. A/B are the
 // SNES's B/Y (the face buttons most games lean on: jump and run/attack).
@@ -148,6 +158,7 @@ class SnesScene : public Scene {
     static constexpr int kMaxRoms = 24;
     static constexpr int kNameMax = 256;                 // FAT long names fit whole
     static constexpr int kRows = 6;
+    static constexpr int kLcdRows = 2;                   // LCD DMA chunk: 2 lines (1KB), internal RAM is scarce
     static constexpr int kSnesSamples = 534;             // per frame at 32040Hz (as tools/snes)
     static constexpr int kOutRate = 22050;               // audio engine rate (mono)
     static constexpr int kNominalOut = kSnesSamples * kOutRate / 32040;   // 367
@@ -342,6 +353,7 @@ class SnesScene : public Scene {
       f.close();
 
       LittleFS.end();   // mounted for the boot chime; this scene never returns
+      if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
       log_heap("before core");
       g_arena_left = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
       g_arena_left = g_arena_left > 64 ? g_arena_left - 64 : 0;
@@ -517,7 +529,11 @@ class SnesScene : public Scene {
       Serial.printf("[snes] %.1f ms/frame (%.1f fps): input %.1f emu %.1f render-wait %.1f audio %.1f other %.1f\n",
                     ms, 1000.0f / ms, perf_[0] / 1000.0f / n, perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n,
                     perf_[3] / 1000.0f / n, perf_[4] / 1000.0f / n);
+#ifdef SNES_AUTOSTART
       if (disp_frames_) Serial.printf("[snes]   display: %u frames shown, %.1f ms each, %d non-black pixels in one\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_, disp_lit_);
+#else
+      if (disp_frames_) Serial.printf("[snes]   display: %u frames shown, %.1f ms each\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_);
+#endif
 #ifdef SNES_AUTOSTART
       Serial.printf("[snes]   stack headroom: emu %u disp %u ppu %u, internal free %u\n",
                     (unsigned)uxTaskGetStackHighWaterMark(emu_task_), (unsigned)uxTaskGetStackHighWaterMark(disp_task_),
@@ -572,19 +588,92 @@ class SnesScene : public Scene {
 
     static void disp_trampoline(void* p) { static_cast<SnesScene*>(p)->disp_loop(); }
 
-    // The LCD is written the way the NES and GB scenes do it (TFT_eSPI's
-    // blocking pushImage from a core-0 task), which is known to show up on
-    // this panel. Both DMA routes tried (TFT_eSPI's, and spi_master alone)
-    // left the panel black here, cause not found yet; DMA would free core 0
-    // during the ~25ms transfer, so it's worth another look.
-    void disp_loop() {
+    // The LCD, while a game runs, is driven through ESP-IDF's spi_master
+    // alone, with DMA, so core 0 isn't tied up for the ~25ms a frame takes
+    // to send. Two things make that work on this board (src/lcdtest):
+    //  - the panel's CS is tied low, so it frames bytes by counting clocks
+    //    from reset; setting the bus up puts a stray edge on SCLK, so the
+    //    panel is reset and re-initialized (TFT_eSPI's init) afterwards;
+    //  - spi_master leaves SPI2's DMA_TX_ENA set, which stops TFT_eSPI's
+    //    register-level writes from going out, so it is cleared before that
+    //    init, and TFT_eSPI isn't used again (no volume overlay in games).
+    spi_device_handle_t lcd_{nullptr};
+    uint16_t* lcd_buf_[2]{nullptr, nullptr};
+    uint8_t* lcd_cmd_{nullptr};
+
+    // The LCD's DMA buffers, taken before the emulation's memory (afterwards
+    // internal RAM can be too short for them, depending on the game).
+    bool lcd_alloc() {
+      for (int i = 0; i < 2; i++) {
+        lcd_buf_[i] = (uint16_t*)heap_caps_malloc(kLcdRows * kW * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (!lcd_buf_[i]) return false;
+      }
+      lcd_cmd_ = (uint8_t*)heap_caps_malloc(16, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+      return lcd_cmd_ != nullptr;
+    }
+
+    bool lcd_init() {
+      spi_bus_config_t bus = {};
+      bus.mosi_io_num = TFT_MOSI;
+      bus.miso_io_num = -1;
+      bus.sclk_io_num = TFT_SCLK;
+      bus.quadwp_io_num = -1;
+      bus.quadhd_io_num = -1;
+      bus.max_transfer_sz = kLcdRows * kW * 2;
+      if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
+      spi_device_interface_config_t dev = {};
+      dev.clock_speed_hz = 40000000;
+      dev.mode = 3;   // as TFT_eSPI for an ST7789 without CS
+      dev.spics_io_num = -1;
+      dev.queue_size = 2;
+      dev.flags = SPI_DEVICE_NO_DUMMY | SPI_DEVICE_HALFDUPLEX;
+      dev.pre_cb = snes_lcd_pre_cb;
+      if (spi_bus_add_device(SPI2_HOST, &dev, &lcd_) != ESP_OK) return false;
+      // re-sync the panel (see above)
+      volatile uint32_t* dma_conf = (volatile uint32_t*)(DR_REG_SPI2_BASE + 0x30);
+      *dma_conf &= ~((1u << 27) | (1u << 28));   // DMA_RX_ENA, DMA_TX_ENA
       TFT_eSPI& s = *screen_;
+      s.init();
+      s.setRotation(1);
+      s.fillScreen(TFT_BLACK);
+      return true;
+    }
+
+    void lcd_send(const uint8_t* p, int n, int dc) {
+      spi_transaction_t t = {};
+      memcpy(lcd_cmd_, p, n);
+      t.length = 8 * n;
+      t.tx_buffer = lcd_cmd_;
+      t.user = (void*)(intptr_t)dc;
+      spi_device_polling_transmit(lcd_, &t);
+    }
+
+    void lcd_window(int x0, int y0, int x1, int y1) {
+      uint8_t caset = 0x2a, raset = 0x2b, ramwr = 0x2c;
+      uint8_t c[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
+      uint8_t r[4] = {(uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1};
+      lcd_send(&caset, 1, 0); lcd_send(c, 4, 1);
+      lcd_send(&raset, 1, 0); lcd_send(r, 4, 1);
+      lcd_send(&ramwr, 1, 0);
+    }
+
+    void disp_loop() {
+      bool ok = lcd_init();
+      Serial.printf("[snes] display %s, internal free %u\n", ok ? "on (DMA)" : "FAILED",
+                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      if (!ok) {
+        // the bus didn't come up: say so on the panel the old way
+        screen_->fillScreen(TFT_BLACK);
+        screen_->setTextColor(TFT_RED, TFT_BLACK);
+        screen_->setTextDatum(MC_DATUM);
+        screen_->drawString("DISPLAY INIT FAILED", SCREEN_W / 2, SCREEN_H / 2, 2);
+        vTaskDelete(nullptr);
+      }
       for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         uint32_t t0 = micros();
 #ifndef SNES_NO_DISPLAY
         push_frame(disp_src_, disp_h_);
-        if (overlay_) overlay_->tick(s, TFT_BLACK);
 #endif
 #ifdef SNES_AUTOSTART
         if (disp_frames_ == 0) {   // once per log period: is the frame black?
@@ -599,16 +688,54 @@ class SnesScene : public Scene {
       }
     }
 
-    // RGB565 in native byte order; TFT_eSPI swaps to the panel's big-endian.
+    // RGB565 rows (native byte order) to the panel (big-endian) through two
+    // small DMA buffers: one is filled while the other is sent.
     void push_frame(const uint16_t* src, int h) {
-      TFT_eSPI& s = *screen_;
       int y0 = (SCREEN_H - h) / 2;
       if (h != shown_h_) {   // 224 <-> 239 lines: clear the bands
-        s.fillScreen(TFT_BLACK);
+        clear_panel();
         shown_h_ = h;
       }
-      s.setSwapBytes(true);
-      s.pushImage(kOffX, y0, kW, h, const_cast<uint16_t*>(src));
+      lcd_window(kOffX, y0, kOffX + kW - 1, y0 + h - 1);
+      spi_transaction_t t[2] = {};
+      int queued = 0, b = 0;
+      for (int y = 0; y < h; y += kLcdRows) {
+        int rows = h - y < kLcdRows ? h - y : kLcdRows;
+        if (queued == 2) {   // buffer b's previous transfer must be done
+          spi_transaction_t* done;
+          spi_device_get_trans_result(lcd_, &done, portMAX_DELAY);
+          queued--;
+        }
+        const uint16_t* in = src + y * kW;
+        uint16_t* out = lcd_buf_[b];
+        for (int i = 0; i < rows * kW; i++) {
+          uint16_t v = in[i];
+          out[i] = (uint16_t)((v << 8) | (v >> 8));
+        }
+        t[b] = spi_transaction_t{};
+        t[b].length = rows * kW * 16;
+        t[b].tx_buffer = out;
+        t[b].user = (void*)1;
+        spi_device_queue_trans(lcd_, &t[b], portMAX_DELAY);
+        queued++;
+        b ^= 1;
+      }
+      while (queued--) {
+        spi_transaction_t* done;
+        spi_device_get_trans_result(lcd_, &done, portMAX_DELAY);
+      }
+    }
+
+    void clear_panel() {
+      memset(lcd_buf_[0], 0, kLcdRows * kW * 2);
+      lcd_window(0, 0, SCREEN_W - 1, SCREEN_H - 1);
+      for (int pixels = SCREEN_W * SCREEN_H; pixels > 0; pixels -= kLcdRows * kW) {
+        spi_transaction_t t = {};
+        t.length = (pixels < kLcdRows * kW ? pixels : kLcdRows * kW) * 16;
+        t.tx_buffer = lcd_buf_[0];
+        t.user = (void*)1;
+        spi_device_polling_transmit(lcd_, &t);
+      }
     }
 };
 
