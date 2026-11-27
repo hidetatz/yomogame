@@ -16,10 +16,12 @@
        TileAddr += CBG.NameSelect; \
     TileAddr &= 0xffff; \
     pCache = &CBG.Buffer[(TileNumber = (TileAddr >> CBG.TileShift)) << 6]; \
-    if (CBG.Buffered [TileNumber] != (0x10|CBG.Depth)) \
-    { \
+    /* 0: not converted, 1: converted, BLANK_TILE: converted, all clear. \
+     * (pico-snesplus tagged it with the depth, the cache being shared by \
+     * the depths, which left blank tiles converted again on every draw; \
+     * each depth has its own region now: ppu.h, S9X_TC_*.) */ \
+    if (!CBG.Buffered [TileNumber]) \
       CBG.Buffered[TileNumber] = ConvertTile (pCache, TileAddr); \
-    } \
     if (CBG.Buffered [TileNumber] == BLANK_TILE) \
        return; \
     if (CBG.DirectColourMode) \

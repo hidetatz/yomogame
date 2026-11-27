@@ -1071,7 +1071,6 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
    uint32_t Width;
    uint32_t Y;
    int32_t OffsetEnableMask;
-   static const int32_t Lines = 1;
    int32_t OffsetMask;
    int32_t OffsetShift;
    int32_t VOffsetOffset = BGMode == 4 ? 0 : 32;
@@ -1138,9 +1137,21 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
       OffsetShift = 3;
    }
 
-   for (Y = GFX.StartY; Y <= GFX.EndY; Y++)
+   /* yomogame: lines with the same scroll on this BG and on BG3 (whose
+    * scroll alone picks the row of offset data) draw alike, so each tile
+    * column draws them together, up to its tile row's end, in one call
+    * (upstream draws a line at a time, a call per tile per line). */
+   uint32_t Yend;
+   for (Y = GFX.StartY; Y <= GFX.EndY; Y = Yend + 1)
    {
       uint32_t VOff = LineData [Y].BG[2].VOffset - 1;
+      Yend = Y;
+      while (Yend < GFX.EndY &&
+             LineData [Yend + 1].BG[bg].VOffset == LineData [Y].BG[bg].VOffset &&
+             LineData [Yend + 1].BG[bg].HOffset == LineData [Y].BG[bg].HOffset &&
+             LineData [Yend + 1].BG[2].VOffset == LineData [Y].BG[2].VOffset &&
+             LineData [Yend + 1].BG[2].HOffset == LineData [Y].BG[2].HOffset)
+         Yend++;
       uint32_t HOff = LineData [Y].BG[2].HOffset;
       int32_t VirtAlign;
       int32_t ScreenLine = VOff >> 3;
@@ -1195,7 +1206,7 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
          uint16_t* b2;
          uint32_t TotalCount = 0;
          uint32_t MaxCount = 8;
-         uint32_t LineHOffset, s;
+         uint32_t LineHOffset, s, yy, Lines;
          bool left_hand_edge;
 
          if (!GFX.pCurrentClip->Count [bg])
@@ -1214,7 +1225,7 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
 
 
          LineHOffset    = LineData [Y].BG[bg].HOffset;
-         s              = Left * GFX.PixSize + Y * GFX.PPL;
+         s              = Left * GFX.PixSize;   /* + the line's start, below */
          left_hand_edge = (Left == 0);
          Width          = Right - Left;
 
@@ -1273,46 +1284,9 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
                   /* end MK */
                }
             }
-            VirtAlign = ((Y + VOffset) & 7) << 3;
-            ScreenLine = (VOffset + Y) >> OffsetShift;
-
-            if (((VOffset + Y) & 15) > 7)
-            {
-               t1 = 16;
-               t2 = 0;
-            }
-            else
-            {
-               t1 = 0;
-               t2 = 16;
-            }
-
-            if (ScreenLine & 0x20)
-               b1 = SC2, b2 = SC3;
-            else
-               b1 = SC0, b2 = SC1;
-
-            b1 += (ScreenLine & 0x1f) << 5;
-            b2 += (ScreenLine & 0x1f) << 5;
-
             HPos = (HOffset + Left) & OffsetMask;
 
             Quot = HPos >> 3;
-
-            if (CBG.TileSize == 8)
-            {
-               if (Quot > 31)
-                  t = b2 + (Quot & 0x1f);
-               else
-                  t = b1 + Quot;
-            }
-            else
-            {
-               if (Quot > 63)
-                  t = b2 + ((Quot >> 1) & 0x1f);
-               else
-                  t = b1 + (Quot >> 1);
-            }
 
             if (MaxCount + TotalCount > Width)
                MaxCount = Width - TotalCount;
@@ -1324,24 +1298,71 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
                Count = MaxCount;
 
             s -= (IPPU.HalfWidthPixels ? Offset >> 1 : Offset) * GFX.PixSize;
-            Tile = READ_2BYTES(t);
-            GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (CBG.TileSize == 8)
-               (*DrawClippedTilePtr)(Tile, s, Offset, Count, VirtAlign, Lines);
-            else
+            /* this column, lines Y..Yend: a call per tile row */
+            for (yy = Y; yy <= Yend; yy += Lines)
             {
-               if (!(Tile & (V_FLIP | H_FLIP))) /* Normal, unflipped */
-                  (*DrawClippedTilePtr)(Tile + t1 + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
-               else if (Tile & H_FLIP)
+               uint32_t ss = s + yy * GFX.PPL;
+               Lines = 8 - ((yy + VOffset) & 7);
+               if (Lines > Yend - yy + 1)
+                  Lines = Yend - yy + 1;
+
+               VirtAlign = ((yy + VOffset) & 7) << 3;
+               ScreenLine = (VOffset + yy) >> OffsetShift;
+
+               if (((VOffset + yy) & 15) > 7)
                {
-                  if (Tile & V_FLIP) /* H & V flip */
-                     (*DrawClippedTilePtr)(Tile + t2 + 1 - (Quot & 1), s, Offset, Count, VirtAlign, Lines);
-                  else /* H flip only */
-                     (*DrawClippedTilePtr)(Tile + t1 + 1 - (Quot & 1), s, Offset, Count, VirtAlign, Lines);
+                  t1 = 16;
+                  t2 = 0;
                }
-               else /* V flip only */
-                  (*DrawClippedTilePtr)(Tile + t2 + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
+               else
+               {
+                  t1 = 0;
+                  t2 = 16;
+               }
+
+               if (ScreenLine & 0x20)
+                  b1 = SC2, b2 = SC3;
+               else
+                  b1 = SC0, b2 = SC1;
+
+               b1 += (ScreenLine & 0x1f) << 5;
+               b2 += (ScreenLine & 0x1f) << 5;
+
+               if (CBG.TileSize == 8)
+               {
+                  if (Quot > 31)
+                     t = b2 + (Quot & 0x1f);
+                  else
+                     t = b1 + Quot;
+               }
+               else
+               {
+                  if (Quot > 63)
+                     t = b2 + ((Quot >> 1) & 0x1f);
+                  else
+                     t = b1 + (Quot >> 1);
+               }
+
+               Tile = READ_2BYTES(t);
+               GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
+
+               if (CBG.TileSize == 8)
+                  (*DrawClippedTilePtr)(Tile, ss, Offset, Count, VirtAlign, Lines);
+               else
+               {
+                  if (!(Tile & (V_FLIP | H_FLIP))) /* Normal, unflipped */
+                     (*DrawClippedTilePtr)(Tile + t1 + (Quot & 1), ss, Offset, Count, VirtAlign, Lines);
+                  else if (Tile & H_FLIP)
+                  {
+                     if (Tile & V_FLIP) /* H & V flip */
+                        (*DrawClippedTilePtr)(Tile + t2 + 1 - (Quot & 1), ss, Offset, Count, VirtAlign, Lines);
+                     else /* H flip only */
+                        (*DrawClippedTilePtr)(Tile + t1 + 1 - (Quot & 1), ss, Offset, Count, VirtAlign, Lines);
+                  }
+                  else /* V flip only */
+                     (*DrawClippedTilePtr)(Tile + t2 + (Quot & 1), ss, Offset, Count, VirtAlign, Lines);
+               }
             }
 
             Left += Count;
