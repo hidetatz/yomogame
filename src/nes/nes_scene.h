@@ -103,6 +103,9 @@ class NesScene : public Scene {
     enum class State { PICK, ERROR, RUN, DEAD };
 
     static constexpr int kMaxRoms = 24;
+    // FAT long names are at most 255 chars, so every name fits whole (a
+    // truncated name would open the wrong file).
+    static constexpr int kNameMax = 256;
 
     // NES output is the full, uncropped 256x240 frame (see osd.cpp). If the
     // panel fits it (V2's 320x240), show it 1:1 centred; otherwise (V1's
@@ -120,13 +123,13 @@ class NesScene : public Scene {
     TFT_eSPI* screen_{nullptr};
     volui::VolumeOverlay* overlay_{nullptr};
 
-    char roms_[kMaxRoms][40];
+    char roms_[kMaxRoms][kNameMax];
     int rom_count_{0};
     int selected_{0};
     bool dirty_{true};
     input::ButtonState prev_{};
 
-    char rom_path_[64];
+    char rom_path_[kNameMax + 8];
     TaskHandle_t emu_task_{nullptr};
     StreamBufferHandle_t audio_ring_{nullptr};
     audio::Audio* audio_{nullptr};
@@ -224,17 +227,28 @@ class NesScene : public Scene {
       for (int i = 0; i < kRows && list_top() + i < rom_count_; i++) draw_row(s, list_top() + i);
     }
 
+    // Copies name into out, cut short with "..." if it is wider than max_w
+    // pixels in font 1.
+    static void fit_name(TFT_eSPI& s, const char* name, int max_w, char* out, size_t out_size) {
+      strncpy(out, name, out_size - 1);
+      out[out_size - 1] = '\0';
+      if (s.textWidth(out, 1) <= max_w) return;
+      int dots = s.textWidth("...", 1);
+      for (size_t len = strlen(out); len > 0 && s.textWidth(out, 1) + dots > max_w; ) out[--len] = '\0';
+      strncat(out, "...", out_size - strlen(out) - 1);
+    }
+
     // One ROM name, at its row in the current window.
     void draw_row(TFT_eSPI& s, int idx) {
       const int bar_h = 18;
       int y = 45 + (idx - list_top()) * 28;   // vertical center of this row
       bool sel = idx == selected_;
       s.setTextDatum(ML_DATUM);   // middle-left: vertically centers the text in its bar
-      // Also clear the right margin: a long name can run past the bar.
-      s.fillRect(SCREEN_W - 6, y - bar_h / 2, 6, bar_h, TFT_BLACK);
       s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_MAROON : TFT_BLACK);
       s.setTextColor(TFT_WHITE, sel ? TFT_MAROON : TFT_BLACK);
-      s.drawString(roms_[idx], 12, y, 1);
+      char shown[kNameMax];
+      fit_name(s, roms_[idx], SCREEN_W - 24, shown, sizeof(shown));
+      s.drawString(shown, 12, y, 1);
     }
 
     /* ---- RUN ---- */

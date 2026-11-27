@@ -88,6 +88,9 @@ class GbScene : public Scene {
     static constexpr int OFFX = (SCREEN_W - OUTW) / 2; // V1: 0,  V2: 40
     static constexpr int OFFY = (SCREEN_H - OUTH) / 2; // 12
     static constexpr int kMaxRoms = 24;
+    // FAT long names are at most 255 chars, so every name fits whole (a
+    // truncated name would open the wrong file).
+    static constexpr int kNameMax = 256;
     static constexpr int kMono = AUDIO_SAMPLES;        // per-frame mono samples
     static constexpr int kStereo = AUDIO_SAMPLES_TOTAL;
 
@@ -98,7 +101,7 @@ class GbScene : public Scene {
     volui::VolumeOverlay* overlay_{nullptr};
     input::Buttons* buttons_{nullptr};
 
-    char roms_[kMaxRoms][40];
+    char roms_[kMaxRoms][kNameMax];
     int rom_count_{0};
     int selected_{0};
     bool dirty_{true};
@@ -116,7 +119,7 @@ class GbScene : public Scene {
     uint8_t* cart_ram_{nullptr};
     uint32_t rom_size_{0};
     uint32_t save_size_{0};
-    char sav_path_[64]{};
+    char sav_path_[kNameMax + 8]{};
     volatile bool sram_dirty_{false};
     volatile uint32_t sram_dirty_at_{0};
     volatile uint32_t sram_write_bytes_{0};   // writes in the current RAM-enabled window
@@ -238,17 +241,28 @@ class GbScene : public Scene {
       for (int i = 0; i < kRows && list_top() + i < rom_count_; i++) draw_row(s, list_top() + i);
     }
 
+    // Copies name into out, cut short with "..." if it is wider than max_w
+    // pixels in font 1.
+    static void fit_name(TFT_eSPI& s, const char* name, int max_w, char* out, size_t out_size) {
+      strncpy(out, name, out_size - 1);
+      out[out_size - 1] = '\0';
+      if (s.textWidth(out, 1) <= max_w) return;
+      int dots = s.textWidth("...", 1);
+      for (size_t len = strlen(out); len > 0 && s.textWidth(out, 1) + dots > max_w; ) out[--len] = '\0';
+      strncat(out, "...", out_size - strlen(out) - 1);
+    }
+
     // One ROM name, at its row in the current window.
     void draw_row(TFT_eSPI& s, int idx) {
       const int bar_h = 18;
       int y = 45 + (idx - list_top()) * 28;   // vertical center of this row
       bool sel = idx == selected_;
       s.setTextDatum(ML_DATUM);   // middle-left: vertically centers the text in its bar
-      // Also clear the right margin: a long name can run past the bar.
-      s.fillRect(SCREEN_W - 6, y - bar_h / 2, 6, bar_h, TFT_BLACK);
       s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_LIGHTGREY : TFT_BLACK);
       s.setTextColor(sel ? TFT_BLACK : TFT_LIGHTGREY, sel ? TFT_LIGHTGREY : TFT_BLACK);
-      s.drawString(roms_[idx], 12, y, 1);
+      char shown[kNameMax];
+      fit_name(s, roms_[idx], SCREEN_W - 24, shown, sizeof(shown));
+      s.drawString(shown, 12, y, 1);
     }
 
     /* ---- Peanut-GB callbacks (priv == this) ----
@@ -315,7 +329,7 @@ class GbScene : public Scene {
     }
 
     void start_emu(Context& ctx) {
-      char path[64];
+      char path[kNameMax + 8];
       snprintf(path, sizeof(path), "/gb/%s", roms_[selected_]);
 
       // gb_s must be in internal RAM (see gb_ above) and is ~50KB with GBC
