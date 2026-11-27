@@ -67,12 +67,13 @@ static const uint8_t Depths[8][4] =
    {0,         0,         0,         0}          /* 7 */
 };
 
-static NormalTileRenderer  DrawTilePtr;
-static ClippedTileRenderer DrawClippedTilePtr;
-static NormalTileRenderer  DrawHiResTilePtr;
-static ClippedTileRenderer DrawHiResClippedTilePtr;
-static LargePixelRenderer  DrawLargePixelPtr;
-static uint8_t  Mode7Depths [2];
+/* per core (gfx.h, S9xRenderCtx) */
+#define DrawTilePtr             (s9x_rctx[s9x_core()].DrawTilePtr)
+#define DrawClippedTilePtr      (s9x_rctx[s9x_core()].DrawClippedTilePtr)
+#define DrawHiResTilePtr        (s9x_rctx[s9x_core()].DrawHiResTilePtr)
+#define DrawHiResClippedTilePtr (s9x_rctx[s9x_core()].DrawHiResClippedTilePtr)
+#define DrawLargePixelPtr       (s9x_rctx[s9x_core()].DrawLargePixelPtr)
+#define Mode7Depths             (s9x_rctx[s9x_core()].Mode7Depths)
 
 static struct {
    SLineData LineData[240];
@@ -679,17 +680,17 @@ static void DrawOBJS(bool OnMain, uint8_t D)
 
    int32_t clipcount;
    uint32_t Y, Offset;
-   BG.BitShift = 4;
-   BG.TileShift = 5;
-   BG.TileAddress = PPU.OBJNameBase;
-   BG.StartPalette = 128;
-   BG.PaletteShift = 4;
-   BG.PaletteMask = 7;
-   BG.Depth = TILE_4BIT;
-   BG.Buffer = IPPU.TileCache;
-   BG.Buffered = IPPU.TileCached;
-   BG.NameSelect = PPU.OBJNameSelect;
-   BG.DirectColourMode = false;
+   CBG.BitShift = 4;
+   CBG.TileShift = 5;
+   CBG.TileAddress = PPU.OBJNameBase;
+   CBG.StartPalette = 128;
+   CBG.PaletteShift = 4;
+   CBG.PaletteMask = 7;
+   CBG.Depth = TILE_4BIT;
+   CBG.Buffer = IPPU.TileCache + S9X_TC_4BIT * 64;
+   CBG.Buffered = IPPU.TileCached + S9X_TC_4BIT;
+   CBG.NameSelect = PPU.OBJNameSelect;
+   CBG.DirectColourMode = false;
    GFX.PixSize = 1;
    clipcount = GFX.pCurrentClip->Count [4];
 
@@ -874,9 +875,9 @@ static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
    depths[1] = Z2;
 
    if (BGMode == 0)
-      BG.StartPalette = bg << 5;
+      CBG.StartPalette = bg << 5;
    else
-      BG.StartPalette = 0;
+      CBG.StartPalette = 0;
 
    SC0 = (uint16_t*) &Memory.VRAM[PPU.BG[bg].SCBase << 1];
 
@@ -906,7 +907,7 @@ static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
    if (((uint8_t*)SC3 - Memory.VRAM) >= 0x10000)
       SC3 -= 0x08000;
 
-   if (BG.TileSize == 16)
+   if (CBG.TileSize == 16)
    {
       OffsetMask = 0x3ff;
       OffsetShift = 4;
@@ -987,7 +988,7 @@ static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
             if (x + PixWidth >= Right)
                PixWidth = Right - x;
 
-            if (BG.TileSize == 8 && !m5)
+            if (CBG.TileSize == 8 && !m5)
             {
                if (Quot > 31)
                   t = b2 + (Quot & 0x1f);
@@ -1006,7 +1007,7 @@ static void DrawBackgroundMosaic(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
             /* Draw tile... */
-            if (BG.TileSize != 8)
+            if (CBG.TileSize != 8)
             {
                if (Tile & H_FLIP)
                {
@@ -1078,7 +1079,7 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
 
    depths[0] = Z1;
    depths[1] = Z2;
-   BG.StartPalette = 0;
+   CBG.StartPalette = 0;
    BPS0 = (uint16_t*) &Memory.VRAM[PPU.BG[2].SCBase << 1];
 
    if (PPU.BG[2].SCSize & 1)
@@ -1126,7 +1127,7 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
 
    OffsetEnableMask = 1 << (bg + 13);
 
-   if (BG.TileSize == 16)
+   if (CBG.TileSize == 16)
    {
       OffsetMask = 0x3ff;
       OffsetShift = 4;
@@ -1298,7 +1299,7 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
 
             Quot = HPos >> 3;
 
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
             {
                if (Quot > 31)
                   t = b2 + (Quot & 0x1f);
@@ -1326,7 +1327,7 @@ static void DrawBackgroundOffset(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
                (*DrawClippedTilePtr)(Tile, s, Offset, Count, VirtAlign, Lines);
             else
             {
@@ -1389,7 +1390,7 @@ static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
    GFX.PixSize = 1;
    depths[0]       = Z1;
    depths[1]       = Z2;
-   BG.StartPalette = 0;
+   CBG.StartPalette = 0;
 
    SC0 = (uint16_t*) &Memory.VRAM[PPU.BG[bg].SCBase << 1];
 
@@ -1417,7 +1418,7 @@ static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
    if (((uint8_t*)SC3 - Memory.VRAM) >= 0x10000)
       SC3 -= 0x08000;
 
-   if (BG.TileSize == 16)
+   if (CBG.TileSize == 16)
       VOffsetShift = 4;
    else
       VOffsetShift = 3;
@@ -1517,7 +1518,7 @@ static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
             {
                if (!(Tile & H_FLIP)) /* Normal, unflipped */
                   (*DrawHiResClippedTilePtr)(Tile + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
@@ -1557,7 +1558,7 @@ static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
          {
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
             {
                if (!(Tile & H_FLIP)) /* Normal, unflipped */
                   (*DrawHiResTilePtr)(Tile + (Quot & 1), s, VirtAlign, Lines);
@@ -1591,7 +1592,7 @@ static void DrawBackgroundMode5(uint32_t bg, uint8_t Z1, uint8_t Z2)
          {
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
             {
                if (!(Tile & H_FLIP)) /* Normal, unflipped */
                   (*DrawHiResClippedTilePtr)(Tile + (Quot & 1), s, 0, Count, VirtAlign, Lines);
@@ -1634,17 +1635,17 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
    int32_t OffsetShift;
    GFX.PixSize = 1;
 
-   BG.TileSize = 8 << (PPU.BG[bg].BGSize);
-   BG.BitShift = BitShifts[BGMode][bg];
-   BG.TileShift = TileShifts[BGMode][bg];
-   BG.TileAddress = PPU.BG[bg].NameBase << 1;
-   BG.NameSelect = 0;
-   BG.Depth = Depths [BGMode][bg];
-   BG.Buffer = IPPU.TileCache;
-   BG.Buffered = IPPU.TileCached;
-   BG.PaletteShift = PaletteShifts[BGMode][bg];
-   BG.PaletteMask = PaletteMasks[BGMode][bg];
-   BG.DirectColourMode = (BGMode == 3 || BGMode == 4) && bg == 0 && (GFX.r2130 & 1);
+   CBG.TileSize = 8 << (PPU.BG[bg].BGSize);
+   CBG.BitShift = BitShifts[BGMode][bg];
+   CBG.TileShift = TileShifts[BGMode][bg];
+   CBG.TileAddress = PPU.BG[bg].NameBase << 1;
+   CBG.NameSelect = 0;
+   CBG.Depth = Depths [BGMode][bg];
+   CBG.Buffer = IPPU.TileCache + S9X_TC_BASE(CBG.TileShift) * 64;
+   CBG.Buffered = IPPU.TileCached + S9X_TC_BASE(CBG.TileShift);
+   CBG.PaletteShift = PaletteShifts[BGMode][bg];
+   CBG.PaletteMask = PaletteMasks[BGMode][bg];
+   CBG.DirectColourMode = (BGMode == 3 || BGMode == 4) && bg == 0 && (GFX.r2130 & 1);
 
    if (PPU.BGMosaic [bg] && PPU.Mosaic > 1)
    {
@@ -1668,9 +1669,9 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
    depths [1] = Z2;
 
    if (BGMode == 0)
-      BG.StartPalette = bg << 5;
+      CBG.StartPalette = bg << 5;
    else
-      BG.StartPalette = 0;
+      CBG.StartPalette = 0;
 
    SC0 = (uint16_t*) &Memory.VRAM[PPU.BG[bg].SCBase << 1];
 
@@ -1698,7 +1699,7 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
    if (((uint8_t*)SC3 - Memory.VRAM) >= 0x10000)
       SC3 -= 0x08000;
 
-   if (BG.TileSize == 16)
+   if (CBG.TileSize == 16)
    {
       OffsetMask = 0x3ff;
       OffsetShift = 4;
@@ -1782,7 +1783,7 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
          HPos = (HOffset + Left) & OffsetMask;
          Quot = HPos >> 3;
 
-         if (BG.TileSize == 8)
+         if (CBG.TileSize == 8)
          {
             if (Quot > 31)
                t = b2 + (Quot & 0x1f);
@@ -1809,7 +1810,7 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
                (*DrawClippedTilePtr)(Tile, s, Offset, Count, VirtAlign, Lines);
             else if (!(Tile & (V_FLIP | H_FLIP))) /* Normal, unflipped */
                (*DrawClippedTilePtr)(Tile + t1 + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
@@ -1823,7 +1824,7 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
             else /* V flip only */
                (*DrawClippedTilePtr)(Tile + t2 + (Quot & 1), s, Offset, Count, VirtAlign, Lines);
 
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
             {
                t++;
                if (Quot == 31)
@@ -1853,7 +1854,7 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize != 8)
+            if (CBG.TileSize != 8)
             {
                if (Tile & H_FLIP) /* Horizontal flip, but what about vertical flip? */
                {
@@ -1870,7 +1871,7 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
             else
                (*DrawTilePtr)(Tile, s, VirtAlign, Lines);
 
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
             {
                t++;
                if (Quot == 31)
@@ -1893,7 +1894,7 @@ static void DrawBackground(uint32_t BGMode, uint32_t bg, uint8_t Z1, uint8_t Z2)
             Tile = READ_2BYTES(t);
             GFX.Z1 = GFX.Z2 = depths [(Tile & 0x2000) >> 13];
 
-            if (BG.TileSize == 8)
+            if (CBG.TileSize == 8)
                (*DrawClippedTilePtr)(Tile, s, 0, Count, VirtAlign, Lines);
             else
             {
@@ -2640,82 +2641,20 @@ static void RenderScreen(uint8_t* Screen, bool sub, bool force_no_add, uint8_t D
    }
 }
 
-void S9xUpdateScreen(void)
+/* One strip chunk of the current block, rows [first, last], drawn and
+ * copied out by the core this runs on (the block loop body of the
+ * pico-snesplus strip renderer). */
+static void s9x_render_rows(uint32_t first, uint32_t last)
 {
    int32_t x2 = 1;
    uint32_t starty, endy, black;
+   extern void s9x_port_strip_repoint(uint32_t row);
+   extern void s9x_port_strip_copyout(uint32_t start_row, uint32_t end_row);
 
+   GFX.StartY = first;
+   GFX.EndY   = last;
+   s9x_port_strip_repoint(first);
    GFX.S = GFX.Screen;
-   GFX.r2131 = Memory.FillRAM [0x2131];
-   GFX.r212c = Memory.FillRAM [0x212c];
-   GFX.r212d = Memory.FillRAM [0x212d];
-   GFX.r2130 = Memory.FillRAM [0x2130];
-   GFX.Pseudo = Memory.FillRAM [0x2133] & 8;
-
-   if (IPPU.OBJChanged)
-      S9xSetupOBJ();
-
-   if (PPU.RecomputeClipWindows)
-   {
-      ComputeClipWindows();
-      PPU.RecomputeClipWindows = false;
-   }
-
-   GFX.StartY = IPPU.PreviousLine;
-   if ((GFX.EndY = IPPU.CurrentLine - 1) >= PPU.ScreenHeight)
-      GFX.EndY = PPU.ScreenHeight - 1;
-
-#if RENDER_TO_FB
-   /* The strip copy-out targets the centered window of the 240-row
-    * framebuffer; a mid-frame 224->239 overscan flip could push rows past
-    * its bottom edge before the host re-anchors. Clamp to the rows that
-    * exist below the anchor (s9x_port_max_endy from port_glue.cpp). */
-   {
-      extern int s9x_port_max_endy;
-      if ((int)GFX.EndY > s9x_port_max_endy)
-         GFX.EndY = s9x_port_max_endy;
-      if (GFX.StartY > GFX.EndY)
-      {
-         IPPU.PreviousLine = IPPU.CurrentLine;
-         return;
-      }
-   }
-#endif
-
-   /* XXX: Check ForceBlank? Or anything else? */
-   PPU.RangeTimeOver |= GFX.OBJLines[GFX.EndY].RTOFlags;
-
-#if RENDER_TO_FB
-   /* force-lores: render mode 5/6 blocks at true half width (even hires
-    * pixels only). The old containment let hires x >= 256 land one row
-    * below its source row; at every strip-chunk seam that spilled row went
-    * to the discarded guard row and the next chunk never redrew it — a
-    * black line through hires screens (DKC's "Nintendo presents"). Half
-    * width keeps every write on its own row AND at its proper position.
-    * Per block: FLUSH_REDRAW runs before a mode change is committed, so
-    * PPU.BGMode here is the mode in effect for [StartY, EndY]. Blocks are
-    * always 256-wide, so no pixel fixup is needed when the flag flips. */
-   IPPU.HalfWidthPixels = (PPU.BGMode == 5 || PPU.BGMode == 6);
-
-   /* Strip renderer: render the block in S9X_STRIP_ROWS-row chunks into
-    * the SRAM staging strips (port_glue.cpp), copying each chunk's
-    * finished rows into the framebuffer window as it completes. Scan-out
-    * then never sees mid-composite pixels. The renderer already handles
-    * arbitrary [StartY,EndY] blocks (mid-frame FLUSH_REDRAW), so finer
-    * chunking is safe; seam tiles take the existing clipped-tile paths.
-    * The loop body below is the unmodified single-block renderer. */
-   uint32_t s9x_full_endy = GFX.EndY;
-   uint32_t s9x_chunk;
-   for (s9x_chunk = GFX.StartY; s9x_chunk <= s9x_full_endy; s9x_chunk += S9X_STRIP_ROWS)
-   {
-      extern void s9x_port_strip_repoint(uint32_t row);
-      GFX.StartY = s9x_chunk;
-      GFX.EndY   = s9x_chunk + S9X_STRIP_ROWS - 1;
-      if (GFX.EndY > s9x_full_endy)
-         GFX.EndY = s9x_full_endy;
-      s9x_port_strip_repoint(s9x_chunk);
-      GFX.S = GFX.Screen;
-#endif
 
    starty = GFX.StartY;
    endy   = GFX.EndY;
@@ -3186,32 +3125,178 @@ void S9xUpdateScreen(void)
       }
    }
 
-#if RENDER_TO_FB
-      /* Chunk fully composited — publish it to the framebuffer window. */
-      {
-         extern void s9x_port_strip_copyout(uint32_t start_row, uint32_t end_row);
-         s9x_port_strip_copyout(GFX.StartY, GFX.EndY);
-      }
-   } /* strip chunk loop */
-#endif
 
-   if (PPU.BGMode != 5 && PPU.BGMode != 6 && IPPU.DoubleWidthPixels)
+   s9x_port_strip_copyout(GFX.StartY, GFX.EndY);
+}
+
+/* A block's chunks, shared out between the cores: each takes the next
+ * chunk until none are left. The helper is woken for blocks of two chunks
+ * or more and starts on a copy of this core's render context; the
+ * emulation core waits for the chunks it took to finish. */
+void s9x_job_lock(void);
+void s9x_job_unlock(void);
+bool s9x_helper_wake(void);   /* false: no helper (draw alone) */
+
+static struct
+{
+   uint32_t first, last;   /* the block's rows */
+   int      next, count;   /* chunks: next to take, how many */
+   int      done;          /* chunks finished */
+   bool     active;
+} s_job;
+
+static int s9x_job_claim(uint32_t* first, uint32_t* last)
+{
+   int i = -1;
+   s9x_job_lock();
+   if (s_job.active && s_job.next < s_job.count)
    {
-      /* Mixture of background modes used on screen - scale width
-       * of all non-mode 5 and 6 pixels. */
-      uint32_t y;
-      for (y = starty; y <= endy; y++)
-      {
-         int32_t x;
-         uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2) + 255;
-         uint16_t* q = p + 255;
-         for (x = 255; x >= 0; x--, p--, q -= 2)
-            q[0] = q[1] = p[0];
-      }
+      i = s_job.next++;
+      *first = s_job.first + (uint32_t) i * S9X_STRIP_ROWS;
+      *last = *first + S9X_STRIP_ROWS - 1;
+      if (*last > s_job.last)
+         *last = s_job.last;
+   }
+   s9x_job_unlock();
+   return i;
+}
+
+static void s9x_job_finish(void)
+{
+   s9x_job_lock();
+   s_job.done++;
+   s9x_job_unlock();
+}
+
+void s9x_render_helper(void)
+{
+   uint32_t first, last;
+   while (s9x_job_claim(&first, &last) >= 0)
+   {
+      s9x_render_rows(first, last);
+      s9x_job_finish();
+   }
+}
+
+static void s9x_render_block(uint32_t first, uint32_t last)
+{
+   int count = (int) ((last - first) / S9X_STRIP_ROWS) + 1;
+   uint32_t a, b;
+
+   if (count < 2)
+   {
+      s9x_render_rows(first, last);
+      return;
+   }
+   s9x_rctx[0] = s9x_rctx[1];   /* the helper starts where this core is */
+   s9x_job_lock();
+   s_job.first  = first;
+   s_job.last   = last;
+   s_job.next   = 0;
+   s_job.count  = count;
+   s_job.done   = 0;
+   s_job.active = true;
+   s9x_job_unlock();
+   s9x_helper_wake();
+
+   while (s9x_job_claim(&a, &b) >= 0)
+   {
+      s9x_render_rows(a, b);
+      s9x_job_finish();
+   }
+   for (;;)   /* the helper's last chunk */
+   {
+      bool all;
+      s9x_job_lock();
+      all = s_job.done == s_job.count;
+      if (all)
+         s_job.active = false;
+      s9x_job_unlock();
+      if (all)
+         break;
+   }
+}
+
+#ifdef SNES_PROFILE
+#include "yomo_prof.h"
+static void S9xUpdateScreenBody(void);
+void S9xUpdateScreen(void)
+{
+   uint32_t c0 = s9x_prof_ccount();
+   S9xUpdateScreenBody();
+   s9x_prof_render += s9x_prof_ccount() - c0;
+}
+#define S9xUpdateScreen S9xUpdateScreenBody
+static
+#endif
+void S9xUpdateScreen(void)
+{
+   int32_t x2 = 1;
+   uint32_t starty, endy, black;
+
+   GFX.S = GFX.Screen;
+   GFX.r2131 = Memory.FillRAM [0x2131];
+   GFX.r212c = Memory.FillRAM [0x212c];
+   GFX.r212d = Memory.FillRAM [0x212d];
+   GFX.r2130 = Memory.FillRAM [0x2130];
+   GFX.Pseudo = Memory.FillRAM [0x2133] & 8;
+
+   if (IPPU.OBJChanged)
+      S9xSetupOBJ();
+
+   if (PPU.RecomputeClipWindows)
+   {
+      ComputeClipWindows();
+      PPU.RecomputeClipWindows = false;
    }
 
-   /* Double the height of the pixels just drawn */
-   FIX_INTERLACE(GFX.Screen, false, GFX.ZBuffer);
+   GFX.StartY = IPPU.PreviousLine;
+   if ((GFX.EndY = IPPU.CurrentLine - 1) >= PPU.ScreenHeight)
+      GFX.EndY = PPU.ScreenHeight - 1;
+
+#if RENDER_TO_FB
+   /* The strip copy-out targets the centered window of the 240-row
+    * framebuffer; a mid-frame 224->239 overscan flip could push rows past
+    * its bottom edge before the host re-anchors. Clamp to the rows that
+    * exist below the anchor (s9x_port_max_endy from port_glue.cpp). */
+   {
+      extern int s9x_port_max_endy;
+      if ((int)GFX.EndY > s9x_port_max_endy)
+         GFX.EndY = s9x_port_max_endy;
+      if (GFX.StartY > GFX.EndY)
+      {
+         IPPU.PreviousLine = IPPU.CurrentLine;
+         return;
+      }
+   }
+#endif
+
+   /* XXX: Check ForceBlank? Or anything else? */
+   PPU.RangeTimeOver |= GFX.OBJLines[GFX.EndY].RTOFlags;
+
+#if RENDER_TO_FB
+   /* force-lores: render mode 5/6 blocks at true half width (even hires
+    * pixels only). The old containment let hires x >= 256 land one row
+    * below its source row; at every strip-chunk seam that spilled row went
+    * to the discarded guard row and the next chunk never redrew it — a
+    * black line through hires screens (DKC's "Nintendo presents"). Half
+    * width keeps every write on its own row AND at its proper position.
+    * Per block: FLUSH_REDRAW runs before a mode change is committed, so
+    * PPU.BGMode here is the mode in effect for [StartY, EndY]. Blocks are
+    * always 256-wide, so no pixel fixup is needed when the flag flips. */
+   IPPU.HalfWidthPixels = (PPU.BGMode == 5 || PPU.BGMode == 6);
+
+   /* Strip renderer: render the block in S9X_STRIP_ROWS-row chunks into
+    * the SRAM staging strips (port_glue.cpp), copying each chunk's
+    * finished rows into the framebuffer window as it completes. Scan-out
+    * then never sees mid-composite pixels. The renderer already handles
+    * arbitrary [StartY,EndY] blocks (mid-frame FLUSH_REDRAW), so finer
+    * chunking is safe; seam tiles take the existing clipped-tile paths.
+    * The loop body below is the unmodified single-block renderer. */
+   s9x_render_block(GFX.StartY, GFX.EndY);
+#else
+#error "yomogame builds the strip renderer only (RENDER_TO_FB)"
+#endif
 
    IPPU.PreviousLine = IPPU.CurrentLine;
 }

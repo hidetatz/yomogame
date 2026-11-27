@@ -65,6 +65,10 @@ void* port_alloc_psram(size_t bytes) {
 
 void port_alloc_free(void* p) { free(p); }
 
+#ifdef SNES_PROFILE
+uint32_t s9x_prof_render, s9x_prof_apu;
+#endif
+
 // ------------------------------------------------------------- log
 
 #ifdef SNES_DEVICE_ALLOC
@@ -95,15 +99,72 @@ void port_sound_lock(void) { pthread_mutex_lock(&s_snd_mux); }
 void port_sound_unlock(void) { pthread_mutex_unlock(&s_snd_mux); }
 #endif
 
+// ------------------------------------------------------------- render helper
+
+// The other core's share of drawing a block (gfx.c, s9x_render_block):
+// snescore_async_worker runs s9x_render_helper each time it is woken.
+#ifdef SNES_DEVICE_ALLOC
+#include <freertos/task.h>
+static portMUX_TYPE s_job_mux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_helper;
+void S9X_HOT s9x_job_lock(void) { portENTER_CRITICAL(&s_job_mux); }
+void S9X_HOT s9x_job_unlock(void) { portEXIT_CRITICAL(&s_job_mux); }
+bool S9X_HOT s9x_helper_wake(void) {
+  if (!s_helper) return false;
+  xTaskNotifyGive(s_helper);
+  return true;
+}
+#else
+#include <semaphore.h>
+static pthread_mutex_t s_job_mux = PTHREAD_MUTEX_INITIALIZER;
+static sem_t s_helper_sem;
+static bool s_helper;
+void s9x_job_lock(void) { pthread_mutex_lock(&s_job_mux); }
+void s9x_job_unlock(void) { pthread_mutex_unlock(&s_job_mux); }
+bool s9x_helper_wake(void) {
+  if (!s_helper) return false;
+  sem_post(&s_helper_sem);
+  return true;
+}
+#endif
+
+static bool s_async;
+
+void* snescore_async_enable(void) {
+  s_async = true;
+  return &s_async;
+}
+
+// On the helper core; never returns.
+void snescore_async_worker(void* handle) {
+  (void)handle;
+#ifdef SNES_DEVICE_ALLOC
+  s_helper = xTaskGetCurrentTaskHandle();
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    s9x_render_helper();
+  }
+#else
+  s9x_core_tls = 0;
+  sem_init(&s_helper_sem, 0, 0);
+  s_helper = true;
+  for (;;) {
+    sem_wait(&s_helper_sem);
+    s9x_render_helper();
+  }
+#endif
+}
+
 // ------------------------------------------------------------- display
 
 #define STRIP_GUARD_ROWS (S9X_STRIP_ROWS + 1)   // see pico-snesplus port_glue.cpp
 #define NOUT 3
 
-static uint8_t* strip_screen;
-static uint8_t* strip_sub;
-static uint8_t* strip_z;
-static uint8_t* strip_subz;
+// Strips per core: both draw chunks of a block at once (gfx.c).
+static uint8_t* strip_screen[2];
+static uint8_t* strip_sub[2];
+static uint8_t* strip_z[2];
+static uint8_t* strip_subz[2];
 
 int s9x_port_max_endy = SNES_HEIGHT_EXTENDED - 1;
 uint8_t* s9x_port_objonline;
@@ -118,15 +179,16 @@ static bool s_skip_next;
 static bool s_rendered;
 
 void S9X_HOT s9x_port_strip_repoint(uint32_t row) {
-  GFX.Screen = strip_screen - (size_t)row * SNES_WIDTH * 2;
-  GFX.SubScreen = strip_sub - (size_t)row * SNES_WIDTH * 2;
-  GFX.ZBuffer = strip_z - (size_t)row * SNES_WIDTH;
-  GFX.SubZBuffer = strip_subz - (size_t)row * SNES_WIDTH;
+  int c = s9x_core();
+  GFX.Screen = strip_screen[c] - (size_t)row * SNES_WIDTH * 2;
+  GFX.SubScreen = strip_sub[c] - (size_t)row * SNES_WIDTH * 2;
+  GFX.ZBuffer = strip_z[c] - (size_t)row * SNES_WIDTH;
+  GFX.SubZBuffer = strip_subz[c] - (size_t)row * SNES_WIDTH;
 }
 
 void S9X_HOT s9x_port_strip_copyout(uint32_t start_row, uint32_t end_row) {
   if (s_draw < 0 || end_row >= SNESCORE_H) return;
-  memcpy(s_out[s_draw] + start_row * SNESCORE_W, strip_screen, (end_row - start_row + 1) * SNES_WIDTH * 2);
+  memcpy(s_out[s_draw] + start_row * SNESCORE_W, strip_screen[s9x_core()], (end_row - start_row + 1) * SNES_WIDTH * 2);
 }
 
 // The tile writers read (never write: those pixels are masked) up to 7
@@ -145,16 +207,16 @@ bool S9xInitDisplay(void) {
   GFX.Pitch = SNES_WIDTH * 2;
   GFX.ZPitch = SNES_WIDTH;
   // hottest first (see pico-snesplus): main Z, screen, sub Z, sub-screen
-  strip_z = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH);
-  strip_screen = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
-  strip_subz = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH);
-  strip_sub = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
+  for (int c = 1; c >= 0; c--) {
+    strip_z[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH);
+    strip_screen[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
+    strip_subz[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH);
+    strip_sub[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
+    if (!strip_z[c] || !strip_screen[c] || !strip_subz[c] || !strip_sub[c]) return false;
+  }
   s9x_port_objonline = port_alloc_psram((size_t)SNES_HEIGHT_EXTENDED * 128);
-  GFX.Screen = strip_screen;
-  GFX.SubScreen = strip_sub;
-  GFX.ZBuffer = strip_z;
-  GFX.SubZBuffer = strip_subz;
-  return strip_screen && strip_sub && strip_z && strip_subz && s9x_port_objonline;
+  s9x_port_strip_repoint(0);
+  return s9x_port_objonline != NULL;
 }
 
 void S9xDeinitDisplay(void) {}
@@ -337,8 +399,6 @@ uint8_t* snescore_sram(int* size) {
 int snescore_save_state(uint8_t** out) { *out = NULL; return 0; }
 bool snescore_load_state(const uint8_t* data, int len) { (void)data; (void)len; return false; }
 
-void* snescore_async_enable(void) { return NULL; }
-void snescore_async_worker(void* handle) { (void)handle; }
 int snescore_prev_frame(uint16_t* out) { (void)out; return 0; }
 const uint16_t* snescore_prev_frame_ref(int* h) { (void)h; return NULL; }
 const uint16_t* snescore_prev_frame_ready(int* h) { (void)h; return NULL; }

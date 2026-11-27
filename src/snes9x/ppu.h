@@ -14,6 +14,23 @@ extern uint8_t  GetBank;
 #define TILE_8BIT 2
 
 #define MAX_2BIT_TILES 4096
+
+/* yomogame: the tile cache has a region per depth (upstream shares one, a
+ * 2bpp and a 4bpp tile of the same number taking turns in a slot): the
+ * two cores draw a block's chunks at once, and one would convert a slot
+ * over the other's tile while it draws it. Flags (IPPU.TileCached) and
+ * 64-byte slots (IPPU.TileCache) at these tile numbers: */
+#define S9X_TC_2BIT  0
+#define S9X_TC_4BIT  4096
+#define S9X_TC_8BIT  (4096 + 2048)
+#define S9X_TC_TILES (4096 + 2048 + 1024)
+#define S9X_TC_BASE(TileShift) ((TileShift) == 4 ? S9X_TC_2BIT : (TileShift) == 5 ? S9X_TC_4BIT : S9X_TC_8BIT)
+#define S9X_TILE_INVALIDATE(address) \
+   do { \
+      IPPU.TileCached[S9X_TC_2BIT + ((address) >> 4)] = false; \
+      IPPU.TileCached[S9X_TC_4BIT + ((address) >> 5)] = false; \
+      IPPU.TileCached[S9X_TC_8BIT + ((address) >> 6)] = false; \
+   } while (0)
 #define MAX_4BIT_TILES 2048
 #define MAX_8BIT_TILES 1024
 
@@ -353,9 +370,7 @@ static INLINE void REGISTER_2118(uint8_t Byte)
    }
    else
       Memory.VRAM[address = (PPU.VMA.Address << 1) & 0xFFFF] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   S9X_TILE_INVALIDATE(address);
    if (!PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -366,9 +381,7 @@ static INLINE void REGISTER_2118_tile(uint8_t Byte)
    uint32_t rem = PPU.VMA.Address & PPU.VMA.Mask1;
    address = (((PPU.VMA.Address & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3)) << 1) & 0xffff;
    Memory.VRAM [address] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   S9X_TILE_INVALIDATE(address);
    if (!PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -377,9 +390,7 @@ static INLINE void REGISTER_2118_linear(uint8_t Byte)
 {
    uint32_t address = (PPU.VMA.Address << 1) & 0xFFFF;
    Memory.VRAM[address] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   S9X_TILE_INVALIDATE(address);
    if (!PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -395,9 +406,7 @@ static INLINE void REGISTER_2119(uint8_t Byte)
    }
    else
       Memory.VRAM[address = ((PPU.VMA.Address << 1) + 1) & 0xFFFF] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   S9X_TILE_INVALIDATE(address);
    if (PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -407,9 +416,7 @@ static INLINE void REGISTER_2119_tile(uint8_t Byte)
    uint32_t rem = PPU.VMA.Address & PPU.VMA.Mask1;
    uint32_t address = ((((PPU.VMA.Address & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3)) << 1) + 1) & 0xFFFF;
    Memory.VRAM [address] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   S9X_TILE_INVALIDATE(address);
    if (PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }
@@ -418,9 +425,7 @@ static INLINE void REGISTER_2119_linear(uint8_t Byte)
 {
    uint32_t address;
    Memory.VRAM[address = ((PPU.VMA.Address << 1) + 1) & 0xFFFF] = Byte;
-   IPPU.TileCached[address >> 4] = false;
-   IPPU.TileCached[address >> 5] = false;
-   IPPU.TileCached[address >> 6] = false;
+   S9X_TILE_INVALIDATE(address);
    if (PPU.VMA.High)
       PPU.VMA.Address += PPU.VMA.Increment;
 }

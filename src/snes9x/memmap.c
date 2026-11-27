@@ -215,10 +215,10 @@ S9X_COLD_INIT bool S9xInitMemory(void)
    IPPU.ScreenColors = (uint16_t *)port_alloc_psram(256 * 9 * sizeof(uint16_t));
    if (IPPU.ScreenColors) memset(IPPU.ScreenColors, 0, 256 * 9 * sizeof(uint16_t));
    IPPU.DirectColors = IPPU.ScreenColors + 256;
-   IPPU.TileCache  = (uint8_t*)port_alloc_psram(MAX_2BIT_TILES * 128);      /* ~512 KB */
-   IPPU.TileCached = (uint8_t*)port_alloc_psram(MAX_2BIT_TILES);            /* 4 KB flags → PSRAM */
-   if (IPPU.TileCache)  memset(IPPU.TileCache,  0, MAX_2BIT_TILES * 128);
-   if (IPPU.TileCached) memset(IPPU.TileCached, 0, MAX_2BIT_TILES);
+   IPPU.TileCache  = (uint8_t*)port_alloc_psram(S9X_TC_TILES * 64);         /* 448 KB, a region per depth (ppu.h) */
+   IPPU.TileCached = (uint8_t*)port_alloc_psram(S9X_TC_TILES);              /* 7 KB flags → PSRAM */
+   if (IPPU.TileCache)  memset(IPPU.TileCache,  0, S9X_TC_TILES * 64);
+   if (IPPU.TileCached) memset(IPPU.TileCached, 0, S9X_TC_TILES);
 
    bytes0x2000 = (uint8_t *)port_alloc_psram(0x2000);                       /* 8 KB unmapped-region placeholder → PSRAM */
 

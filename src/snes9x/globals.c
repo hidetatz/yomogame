@@ -46,9 +46,10 @@ SDMA DMA[8];
 uint8_t* HDMAMemPointers [8];
 uint8_t* HDMABasePointers [8];
 
-SBG BG;
-
-SGFX GFX;
+S9xRenderCtx s9x_rctx[2];
+#ifndef __XTENSA__
+__thread int s9x_core_tls = 1;
+#endif
 
 const int32_t NoiseFreq [32] =
 {

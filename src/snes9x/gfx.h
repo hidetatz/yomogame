@@ -66,8 +66,7 @@ typedef struct
    bool        Pseudo;
 } SGFX;
 
-/* External port interface which must be implemented or initialised for each port. */
-extern SGFX GFX;
+/* GFX is per core (S9xRenderCtx below): see there. */
 
 typedef struct
 {
@@ -109,7 +108,6 @@ typedef struct
    int16_t CentreY;
 } SLineMatrixData;
 
-extern SBG BG;
 
 /* Could use BSWAP instruction on Intel port... */
 #define SWAP_DWORD(dword) dword = ((((dword) & 0x000000ff) << 24) \
@@ -195,4 +193,46 @@ GFX.ZERO [(((C1) | RGB_HI_BITS_MASKx2) - \
 typedef void (*NormalTileRenderer)(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount);
 typedef void (*ClippedTileRenderer)(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount);
 typedef void (*LargePixelRenderer)(uint32_t Tile, int32_t Offset, uint32_t StartPixel, uint32_t Pixels, uint32_t StartLine, uint32_t LineCount);
+
+/* yomogame: a block of lines (S9xUpdateScreen) is rendered in strip-sized
+ * chunks by both cores at once (gfx.c, s9x_render_block). Everything the
+ * renderer writes while drawing is per core: GFX, BG, the tile renderer
+ * pointers and Mode7Depths, here, and the strips (yomo_core.c). What it
+ * only reads (PPU, IPPU, VRAM, the tile cache, LocalState) is shared; the
+ * emulation is stopped while a block is drawn. Index 1 is the emulation's
+ * core (and the only one used outside s9x_render_block), 0 the helper. */
+typedef struct
+{
+   SGFX                gfx;
+   SBG                 bg;
+   NormalTileRenderer  DrawTilePtr;
+   ClippedTileRenderer DrawClippedTilePtr;
+   NormalTileRenderer  DrawHiResTilePtr;
+   ClippedTileRenderer DrawHiResClippedTilePtr;
+   LargePixelRenderer  DrawLargePixelPtr;
+   uint8_t             Mode7Depths[2];
+} S9xRenderCtx;
+
+extern S9xRenderCtx s9x_rctx[2];
+
+#ifdef __XTENSA__
+/* The core this runs on: 0 or 1 (as ESP-IDF's xt_utils_get_core_id). Not
+ * volatile, so a function reads it once: tasks are pinned. */
+static INLINE int s9x_core(void)
+{
+   int id;
+   __asm__("rsr.prid %0\n extui %0, %0, 13, 1" : "=r"(id));
+   return id;
+}
+#else
+extern __thread int s9x_core_tls;   /* host: the helper thread sets 0 */
+#define s9x_core() (s9x_core_tls)
+#endif
+
+#define GFX (s9x_rctx[s9x_core()].gfx)
+/* the global SBG of upstream snes9x (renamed: BG is also a member name) */
+#define CBG (s9x_rctx[s9x_core()].bg)
+
+/* The helper core's half of s9x_render_block (yomo_core.c runs it). */
+void s9x_render_helper(void);
 #endif

@@ -67,10 +67,21 @@ void APUExecute(void);
 #define APU_EXECUTE1() \
 APUExecute();
 
+#ifdef SNES_PROFILE
+#include "yomo_prof.h"
+#define APU_EXECUTE() \
+if (IAPU.APUExecuting && APU.Cycles <= CPU.Cycles) { \
+    uint32_t prof_c0 = s9x_prof_ccount(); \
+    while (APU.Cycles <= CPU.Cycles) \
+      APUExecute(); \
+    s9x_prof_apu += s9x_prof_ccount() - prof_c0; \
+}
+#else
 #define APU_EXECUTE() \
 if (IAPU.APUExecuting) \
     while (APU.Cycles <= CPU.Cycles) \
       APUExecute();
+#endif
 
 #endif
 #endif

@@ -61,7 +61,7 @@ int s9x_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
  * Scan-out therefore only ever sees fully-composited pixels — no mid-render
  * flicker — and ALL per-pixel render traffic (screen, subscreen, both Z
  * buffers) stays in SRAM. 16 rows ≈ 26 KB of strips (with guard rows). */
-#define S9X_STRIP_ROWS 16
+#define S9X_STRIP_ROWS 8   /* yomogame: two sets (one per core) in the RAM of one 16-row set */
 #endif
 
 /* Pico port: memmap.c, apu.c, ppu.c, gfx.c, soundux.c and dma.c are moved

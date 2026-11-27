@@ -44,6 +44,10 @@ static void snes_logf(const char* fmt, ...) {
   snes_write(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
 }
 
+#ifdef SNES_PROFILE
+extern "C" uint32_t s9x_prof_render, s9x_prof_apu;   // src/snes9x/yomo_prof.h
+#endif
+
 // The core's log lines.
 extern "C" void snes_log(const char* line) { snes_write(line, strlen(line)); }
 
@@ -190,6 +194,7 @@ class SnesScene : public Scene {
 
     // display task (core 0): one frame at a time, handed over by the emulation
     TaskHandle_t disp_task_{nullptr};
+    TaskHandle_t gfx_task_{nullptr};
     const uint16_t* disp_src_{nullptr};
     int disp_h_{0};
     volatile bool disp_busy_{false};
@@ -371,10 +376,16 @@ class SnesScene : public Scene {
       running_ = true;
       ctx.audio.set_source(&SnesScene::audio_fill, this);
 
+      // Core 0 helps draw: each block of lines is shared out between the
+      // cores in strip-sized chunks (src/snes9x/gfx.c). Below the display
+      // task (which only refills its DMA buffers between waits: below the
+      // helper, the LCD fell to ~20fps) and audio.
+      void* helper = snescore_async_enable();
       bool ok =
         // stacks measured (stack headroom in the dev build's log) plus margin;
         // the emulation task also writes .srm saves to SD
-        xTaskCreatePinnedToCore(&SnesScene::disp_trampoline, "snesdisp", 2560, this, 3, &disp_task_, 0) == pdPASS &&
+        xTaskCreatePinnedToCore([](void* h) { snescore_async_worker(h); }, "snesgfx", 3072, helper, 4, &gfx_task_, 0) == pdPASS &&
+        xTaskCreatePinnedToCore(&SnesScene::disp_trampoline, "snesdisp", 2560, this, 5, &disp_task_, 0) == pdPASS &&
         xTaskCreatePinnedToCore(&SnesScene::emu_trampoline, "snes", 4608, this, 2, &emu_task_, 1) == pdPASS;
       log_heap("running");
       if (!ok) { snes_logf("[snes] task creation failed\n"); show_error(s, "OUT OF MEMORY"); return; }
@@ -541,14 +552,24 @@ class SnesScene : public Scene {
                     perf_rendered_ ? perf_drawn_us_ / 1000.0f / perf_rendered_ : 0.0f,
                     skipped ? (perf_[0] - perf_drawn_us_) / 1000.0f / skipped : 0.0f,
                     perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n);
+#ifdef SNES_PROFILE
+      {
+        float mhz = getCpuFrequencyMhz() * 1000.0f;   // cycles per ms
+        float render = s9x_prof_render / mhz, apu = s9x_prof_apu / mhz;
+        s9x_prof_render = s9x_prof_apu = 0;
+        snes_logf("[snes]   profile: render %.1f ms per drawn frame, spc700 %.1f ms/frame, cpu+rest %.1f ms/frame\n",
+                  perf_rendered_ ? render / perf_rendered_ : 0.0f, apu / n, perf_[0] / 1000.0f / n - (render + apu) / n);
+      }
+#endif
 #ifdef SNES_AUTOSTART
       if (disp_frames_) snes_logf("[snes]   display: %u frames shown, %.1f ms each, %d non-black pixels in one\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_, disp_lit_);
 #else
       if (disp_frames_) snes_logf("[snes]   display: %u frames shown, %.1f ms each\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_);
 #endif
 #ifdef SNES_AUTOSTART
-      snes_logf("[snes]   stack headroom: emu %u disp %u, internal free %u\n",
+      snes_logf("[snes]   stack headroom: emu %u disp %u gfx %u, internal free %u\n",
                     (unsigned)uxTaskGetStackHighWaterMark(emu_task_), (unsigned)uxTaskGetStackHighWaterMark(disp_task_),
+                    (unsigned)uxTaskGetStackHighWaterMark(gfx_task_),
                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 #endif
       disp_us_ = disp_frames_ = 0;

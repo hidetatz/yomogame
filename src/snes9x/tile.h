@@ -11,22 +11,21 @@
     uint32_t TileAddr
 
 #define TILE_PREAMBLE_CODE() \
-    TileAddr = BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift); \
+    TileAddr = CBG.TileAddress + ((Tile & 0x3ff) << CBG.TileShift); \
     if ((Tile & 0x1ff) >= 256) \
-       TileAddr += BG.NameSelect; \
+       TileAddr += CBG.NameSelect; \
     TileAddr &= 0xffff; \
-    pCache = &BG.Buffer[(TileNumber = (TileAddr >> BG.TileShift)) << 6]; \
-    if (BG.Buffered [TileNumber] != (0x10|BG.Depth)) \
+    pCache = &CBG.Buffer[(TileNumber = (TileAddr >> CBG.TileShift)) << 6]; \
+    if (CBG.Buffered [TileNumber] != (0x10|CBG.Depth)) \
     { \
-      BG.Buffered[TileAddr >> 4] = BG.Buffered[TileAddr >> 5] = BG.Buffered[TileAddr >> 6] = false; \
-      BG.Buffered[TileNumber] = ConvertTile (pCache, TileAddr); \
+      CBG.Buffered[TileNumber] = ConvertTile (pCache, TileAddr); \
     } \
-    if (BG.Buffered [TileNumber] == BLANK_TILE) \
+    if (CBG.Buffered [TileNumber] == BLANK_TILE) \
        return; \
-    if (BG.DirectColourMode) \
-       ScreenColors = &IPPU.DirectColors [((Tile >> 10) & BG.PaletteMask) << 8]; \
+    if (CBG.DirectColourMode) \
+       ScreenColors = &IPPU.DirectColors [((Tile >> 10) & CBG.PaletteMask) << 8]; \
     else \
-       ScreenColors = &IPPU.ScreenColors [(((Tile >> 10) & BG.PaletteMask) << BG.PaletteShift) + BG.StartPalette]
+       ScreenColors = &IPPU.ScreenColors [(((Tile >> 10) & CBG.PaletteMask) << CBG.PaletteShift) + CBG.StartPalette]
 
 #define RENDER_TILE(NORMAL, FLIPPED, N) \
     switch (Tile & (V_FLIP | H_FLIP)) \
