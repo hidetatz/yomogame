@@ -1,0 +1,34 @@
+SNES on yomogame: host-side tools
+=================================
+
+The firmware's SNES core is snes9x (src/snes9x, the ndssfc/CATSFC lineage
+as ported to the RP2350 by pico-snesplus, GPLv2+). This directory builds it
+for the PC with a headless runner, to test and measure it there.
+
+../../src/snes/snescore.h
+                The core's interface, as the runner and the SNES scene use it
+                (implemented in src/snes9x/yomo_core.c).
+snesrun.c       Headless runner (see the header comment for options):
+                runs N frames, optional input script, per-frame CRCs, PNG
+                snapshots, raw audio, timings, and video/audio hashes; -t
+                draws on two threads (as the device on two cores), -k N
+                draws every Nth frame.
+tests/          Test-ROM suite. fetch_testroms.sh pulls PeterLemon's SNES
+                test ROMs at a pinned commit into roms/ (not committed: the
+                upstream has no license). golden.txt: their recorded hashes.
+bench/          Game scenarios (games.txt: ROM, input script, frames), with
+                their recorded hashes (golden.txt; golden-skip2.txt with
+                every 2nd frame drawn).
+
+    make                build/snesrun
+    make check          the suite and the games, compared with the recorded hashes
+    make check-threaded the same drawn on two threads: must match too
+    make check-skip     the games drawing every 2nd frame, one and two threads
+    make check-all      all three
+    make bench          the games' timings
+    make golden         record the hashes anew (only for an intended change)
+    build/snesrun roms/peterlemon/HelloWorld/HelloWorld.sfc -n 300 -p 299:out/hello.png
+
+The hashes are snes9x's own output (not a reference emulator's): the checks
+catch changes, not inaccuracies. Game ROMs are your own dumps; keep them in
+roms/ (ignored). A game missing from roms/ shows as MISSING.

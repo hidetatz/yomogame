@@ -1,0 +1,6 @@
+# <name> <ROM under roms/> <input script> <frames>
+# The ROMs are the user's own dumps (not in the repo); scenarios play from
+# power-on through the title into level 1 so every run sees the same frames.
+smw  Super_Mario_World.sfc  bench/smw.txt  3600
+cmm  Chou_Makai_Mura.sfc    bench/cmm.txt  7200
+sdk  Super_Donkey_Kong.sfc  bench/sdk.txt  6000
