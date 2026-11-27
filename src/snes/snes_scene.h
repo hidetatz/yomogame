@@ -106,10 +106,11 @@ class SnesScene : public Scene {
       screen_  = &ctx.screen;
       overlay_ = &ctx.overlay;
       buttons_ = &ctx.buttons;
+      audio_ = &ctx.audio;
 
       TFT_eSPI& s = ctx.screen;
       s.fillScreen(TFT_BLACK);
-      s.setTextColor(TFT_WHITE, TFT_BLACK);
+      s.setTextColor(grey(s), TFT_BLACK);
       s.setTextDatum(MC_DATUM);
 
       if (SCREEN_W < kW) {
@@ -175,6 +176,7 @@ class SnesScene : public Scene {
     TFT_eSPI* screen_{nullptr};
     volui::VolumeOverlay* overlay_{nullptr};
     input::Buttons* buttons_{nullptr};
+    audio::Audio* audio_{nullptr};
 
     char roms_[kMaxRoms][kNameMax];
     int rom_count_{0};
@@ -254,15 +256,43 @@ class SnesScene : public Scene {
       return nullptr;
     }
 
+    // The console's colours: grey and black, and the four face buttons'
+    // red, yellow, green and blue.
+    static uint16_t grey(TFT_eSPI& s)      { return s.color565(170, 170, 178); }
+    static uint16_t red(TFT_eSPI& s)       { return s.color565(220, 40, 40); }
+    static uint16_t yellow(TFT_eSPI& s)    { return s.color565(240, 200, 30); }
+    static uint16_t green(TFT_eSPI& s)     { return s.color565(40, 170, 70); }
+    static uint16_t blue(TFT_eSPI& s)      { return s.color565(50, 90, 210); }
+
     void draw_pick(TFT_eSPI& s) {
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(TC_DATUM);
-      s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("SELECT ROM", SCREEN_W / 2, 10, 2);
+      s.setTextColor(grey(s), TFT_BLACK);
+      s.drawString("SELECT ROM", SCREEN_W / 2, 8, 2);
+      // the four face buttons under the title
+      const uint16_t dots[4] = {red(s), yellow(s), green(s), blue(s)};
+      for (int i = 0; i < 4; i++) s.fillCircle(SCREEN_W / 2 - 18 + i * 12, 29, 3, dots[i]);
       draw_rows(s);
-      s.setTextDatum(TC_DATUM);
-      s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("A: play   B: back", SCREEN_W / 2, 210, 2);
+      draw_keys(s, true);
+    }
+
+    // "A: play   B: back" (or just the back key) at the bottom, the keys in
+    // the face buttons' colours.
+    void draw_keys(TFT_eSPI& s, bool play) {
+      const int y = 212;
+      s.fillRect(0, y - 9, SCREEN_W, 18, TFT_BLACK);
+      const char* parts[4] = {"A", ": play   ", "B", ": back"};
+      int first = play ? 0 : 2;
+      int w = 0;
+      for (int i = first; i < 4; i++) w += s.textWidth(parts[i], 2);
+      int x = (SCREEN_W - w) / 2;
+      s.setTextDatum(ML_DATUM);
+      for (int i = first; i < 4; i++) {
+        uint16_t c = i == 0 ? red(s) : i == 2 ? yellow(s) : grey(s);
+        s.setTextColor(c, TFT_BLACK);
+        s.drawString(parts[i], x, y, 2);
+        x += s.textWidth(parts[i], 2);
+      }
     }
 
     int list_top() const { return selected_ < kRows ? 0 : selected_ - (kRows - 1); }
@@ -285,8 +315,8 @@ class SnesScene : public Scene {
       int y = 45 + (idx - list_top()) * 28;
       bool sel = idx == selected_;
       s.setTextDatum(ML_DATUM);
-      s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_MAROON : TFT_BLACK);
-      s.setTextColor(TFT_WHITE, sel ? TFT_MAROON : TFT_BLACK);
+      s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? grey(s) : TFT_BLACK);
+      s.setTextColor(sel ? TFT_BLACK : grey(s), sel ? grey(s) : TFT_BLACK);
       char shown[kNameMax];
       fit_name(s, roms_[idx], SCREEN_W - 24, shown, sizeof(shown));
       s.drawString(shown, 12, y, 1);
@@ -295,10 +325,9 @@ class SnesScene : public Scene {
     void show_error(TFT_eSPI& s, const char* msg) {
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(MC_DATUM);
-      s.setTextColor(TFT_RED, TFT_BLACK);
+      s.setTextColor(red(s), TFT_BLACK);
       s.drawString(msg, SCREEN_W / 2, SCREEN_H / 2 - 10, 2);
-      s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("B: back", SCREEN_W / 2, 210, 2);
+      draw_keys(s, false);
       state_ = State::ERROR;
     }
 
@@ -341,7 +370,7 @@ class SnesScene : public Scene {
 
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(MC_DATUM);
-      s.setTextColor(TFT_WHITE, TFT_BLACK);
+      s.setTextColor(grey(s), TFT_BLACK);
       s.drawString("LOADING...", SCREEN_W / 2, SCREEN_H / 2, 2);
 
       // the ROM first (PSRAM), then the emulation's internal RAM
@@ -372,6 +401,7 @@ class SnesScene : public Scene {
       log_heap("after core");
 
       s.fillScreen(TFT_BLACK);
+      vol_seq_ = audio_->volume_generation();   // the bar shows on changes from here
       state_ = State::RUN;
       running_ = true;
       ctx.audio.set_source(&SnesScene::audio_fill, this);
@@ -581,10 +611,30 @@ class SnesScene : public Scene {
 
     // Core-0 audio task: the core mixes straight into the engine's buffer
     // (22050Hz mono), whatever the emulation is doing on the other core.
+    //
+    // SNES games leave a lot of headroom (SMW plays around -32dBFS, DKC
+    // -24dBFS) and sounded quieter than the NES and GB at the same volume,
+    // so the mix is doubled; a peak limiter (instant attack, ~0.2s release)
+    // keeps the loud ones (Chou Makai Mura already peaks at full scale)
+    // from clipping.
+    static constexpr float kGain = 2.0f;
+    static constexpr float kLimit = 30000.0f;
+    float lim_env_{0.0f};   // peak envelope of the amplified signal
+
     static void audio_fill(void* ctx, int16_t* buf, int frames) {
       SnesScene* self = static_cast<SnesScene*>(ctx);
-      if (self->running_) snescore_mix_mono(buf, frames);
-      else memset(buf, 0, frames * sizeof(int16_t));
+      if (!self->running_) { memset(buf, 0, frames * sizeof(int16_t)); return; }
+      snescore_mix_mono(buf, frames);
+      const float release = 0.99977f;   // exp(-1 / (0.2s * 22050Hz))
+      float env = self->lim_env_;
+      for (int i = 0; i < frames; i++) {
+        float v = buf[i] * kGain;
+        float a = v < 0 ? -v : v;
+        env = a > env ? a : env * release;
+        if (env > kLimit) v *= kLimit / env;
+        buf[i] = (int16_t)v;
+      }
+      self->lim_env_ = env;
     }
 
     /* ---- display (core 0) ---- */
@@ -673,8 +723,9 @@ class SnesScene : public Scene {
       }
       uint32_t fps_t = micros(), fps_run = run_index_, fps_shown = shown_total_;
       for (;;) {
-        // wake at least every 250ms for the fps readout
-        bool got = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250)) != 0;
+        // wake at least every 50ms for the volume bar and fps readout
+        bool got = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50)) != 0;
+        draw_volume();
         uint32_t now = micros();
         if (now - fps_t >= 1000000) {
           float sec = (now - fps_t) / 1e6f;
@@ -748,6 +799,46 @@ class SnesScene : public Scene {
       spi_device_polling_transmit(lcd_, &t);
     }
 
+    // Volume bar in the left border, below the fps readout: shown for 1.2s
+    // after the volume changes (as the shell's overlay elsewhere, which
+    // can't draw here: the LCD is on spi_master while a game runs). Filled
+    // from the bottom.
+    static constexpr int kVolX = 10, kVolY = 60, kVolW = 12, kVolH = 170;   // 12x170x2 fits a DMA buffer
+    uint32_t vol_seq_{0}, vol_until_{0};
+    int vol_drawn_{-1};   // level shown, -1: hidden
+
+    void draw_volume() {
+      uint32_t seq = audio_->volume_generation();
+      if (seq != vol_seq_) { vol_seq_ = seq; vol_until_ = millis() + 1200; }
+      bool visible = (int32_t)(millis() - vol_until_) < 0;
+      int level = visible ? audio_->current_volume() : -1;
+      if (level == vol_drawn_) return;
+      vol_drawn_ = level;
+      auto be = [](uint16_t c) { return (uint16_t)((c << 8) | (c >> 8)); };   // panel byte order
+      uint16_t* buf = lcd_buf_[0];   // free between frames (this task's)
+      if (level < 0) {
+        memset(buf, 0, kVolW * kVolH * 2);
+      } else {
+        int max = audio_->max_volume();
+        int filled = max > 0 ? (kVolH - 4) * level / max : 0;
+        for (int y = 0; y < kVolH; y++) {
+          for (int x = 0; x < kVolW; x++) {
+            uint16_t c;
+            if (x == 0 || y == 0 || x == kVolW - 1 || y == kVolH - 1) c = TFT_LIGHTGREY;
+            else if (x >= 2 && x < kVolW - 2 && y >= kVolH - 2 - filled && y < kVolH - 2) c = TFT_BLUE;
+            else c = TFT_DARKGREY;
+            buf[y * kVolW + x] = be(c);
+          }
+        }
+      }
+      lcd_window(kVolX, kVolY, kVolX + kVolW - 1, kVolY + kVolH - 1);
+      spi_transaction_t t = {};
+      t.length = kVolW * kVolH * 16;
+      t.tx_buffer = buf;
+      t.user = (void*)1;
+      spi_device_polling_transmit(lcd_, &t);
+    }
+
     // RGB565 rows (native byte order) to the panel (big-endian) through two
     // small DMA buffers: one is filled while the other is sent.
     void push_frame(const uint16_t* src, int h) {
@@ -756,6 +847,7 @@ class SnesScene : public Scene {
         clear_panel();
         shown_h_ = h;
         fps_drawn_[0] = fps_drawn_[1] = -1;   // the readout went with them
+        if (vol_drawn_ >= 0) vol_drawn_ = -2;  // and the volume bar (redrawn if still shown)
       }
       lcd_window(kOffX, y0, kOffX + kW - 1, y0 + h - 1);
       spi_transaction_t t[2] = {};

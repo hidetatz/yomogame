@@ -3198,6 +3198,12 @@ static void s9x_render_block(uint32_t first, uint32_t last)
    s_job.active = true;
    s9x_job_unlock();
    s9x_helper_wake();
+#ifdef S9X_TEST_HELPER_FIRST
+   {  /* host test: let the helper take chunks first */
+      extern int usleep(unsigned);
+      usleep(200);
+   }
+#endif
 
    while (s9x_job_claim(&a, &b) >= 0)
    {

@@ -184,6 +184,11 @@ void S9X_HOT s9x_port_strip_repoint(uint32_t row) {
   GFX.SubScreen = strip_sub[c] - (size_t)row * SNES_WIDTH * 2;
   GFX.ZBuffer = strip_z[c] - (size_t)row * SNES_WIDTH;
   GFX.SubZBuffer = strip_subz[c] - (size_t)row * SNES_WIDTH;
+  // The sub-screen is addressed from the main screen by these (set once a
+  // frame upstream); each core's strips are apart by their own distances
+  // (on the device some may even be in PSRAM).
+  GFX.Delta = (GFX.SubScreen - GFX.Screen) >> 1;
+  GFX.DepthDelta = GFX.SubZBuffer - GFX.ZBuffer;
 }
 
 void S9X_HOT s9x_port_strip_copyout(uint32_t start_row, uint32_t end_row) {
@@ -212,6 +217,15 @@ bool S9xInitDisplay(void) {
     strip_screen[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
     strip_subz[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH);
     strip_sub[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
+#ifndef SNES_DEVICE_ALLOC
+    // host: the two sets laid out unlike each other, as they can be on the
+    // device (some strips in PSRAM), so tests see the cores' sub-screen
+    // distances (GFX.Delta, GFX.DepthDelta) differ
+    if (c == 0 && strip_sub[c] && strip_subz[c]) {
+      strip_subz[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH + 1024) + 1024;
+      strip_sub[c] = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2 + 2048) + 2048;
+    }
+#endif
     if (!strip_z[c] || !strip_screen[c] || !strip_subz[c] || !strip_sub[c]) return false;
   }
   s9x_port_objonline = port_alloc_psram((size_t)SNES_HEIGHT_EXTENDED * 128);

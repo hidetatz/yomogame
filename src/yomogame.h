@@ -130,7 +130,7 @@ class SelectScene : public Scene {
 
       s.setTextDatum(MC_DATUM);
       s.setTextColor(light_brown(s), TFT_BLACK);
-      s.drawString("UP/DOWN + A", SCREEN_W / 2, 215, 1);
+      s.drawString("UP/DOWN + A", SCREEN_W / 2, 226, 1);   // clear of the last item (ends at 208)
     }
 
     void draw_item(TFT_eSPI& s, int i) {
