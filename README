@@ -6,6 +6,13 @@ Some modifications are made.
 Game Boy — src/gb/ is copied and modified from Peanut-GB (https://github.com/deltabeard/Peanut-GB) .
 Some modifications are made.
 
+SNES — src/snes9x/ is copied and modified from the Snes9x core of
+pico-snesplus (https://github.com/picoplus-devel/pico-snesplus, snes9x/src,
+imported at commit b34830b), a C port of Snes9x
+(https://github.com/snes9xgit/snes9x) of the ndssfc/CATSFC lineage.
+Some modifications are made (the ESP32-S3 port in src/snes9x/yomo_core.c,
+drawing on both cores, the tile cache, offset-per-tile drawing).
+
 == License
 
 The upstream NES emulator code is licensed under the GNU General Public
@@ -18,6 +25,18 @@ src/gb/peanut_gb.h and src/gb/LICENSE.minigb_apu); their notices are retained.
 MIT imposes no copyleft, but this code is combined into the same binary as the
 GPL NES core, so the paragraph below applies to the whole firmware regardless.
 
+The SNES core (src/snes9x/) carries the notices in src/snes9x/LICENSE, kept
+as received. They are not a single license: the ndssfc port is offered under
+the GNU General Public License v2 or later, and parts from ZSNES are under the
+GPL as well, but the file also contains the original Snes9x license, which
+grants use, copying, modification and distribution only for non-commercial
+purposes ("Snes9x is freeware for PERSONAL USE only. Commercial users should
+seek permission of the copyright holders first").
+Until that is cleared up with the copyright holders, treat the SNES core, and
+any firmware built with it, as non-commercial: do not sell it or devices
+running it, or use it to promote a commercial product. (This is a summary of
+the notices, not legal advice.)
+
 Because the yomogame firmware links this GPL code into a single program,
 any distribution of a built yomogame binary (or of a device running it) is
 subject to the GPL: recipients must be able to obtain the complete
@@ -27,7 +46,8 @@ as a whole is distributed under GPL‑3.0‑or‑later.
 The first‑party parts of this project (lib/audio, lib/input,
 lib/volume_overlay, src/tetris/, src/scene.h, src/frame_pusher.h,
 src/yomogame.h, src/main.cpp, src/board.h, src/power.h, src/gb/gb_scene.h,
-src/gb/gb_core.c) are
+src/gb/gb_core.c, src/snes/, src/snes9x/yomo_core.c, src/snes9x/yomo_prof.h,
+tools/snes9x_iram.py, tools/snes/) are
 written by the yomogame author. They are released here under the GPL as part of
 the combined work.
 

@@ -45,3 +45,7 @@ fp-info-cache
 
 # Local project settings
 *.kicad_prl
+
+# Design notes: kept locally, not in the repository
+/design.md
+/design_v2.md
