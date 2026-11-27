@@ -1,4 +1,4 @@
-// Headless SNES runner: the measuring stick for the yomogame SNES core.
+// Headless SNES runner for the yomogame SNES core (src/snes9x).
 //
 //   snesrun ROM [options]
 //     -n N            frames to run (default 600)
@@ -7,15 +7,9 @@
 //                     time) to FILE
 //     -a FILE         write audio as raw s16le stereo 32040 Hz to FILE
 //     -p F:FILE.png   save frame F as PNG (repeatable)
-//     -s F:FILE       save state just before frame F runs
-//     -l FILE         load state FILE after the ROM (use with -f)
-//     -f F            number of the first frame run (default 0): input-script
-//                     frame numbers stay absolute, so `-s F:x` then
-//                     `-l x -f F` resumes the same run at frame F
 //     -q              no per-run summary on stdout (just the final hash)
-//     -t              render PPU lines on a second thread (if the core can)
-//     -P              with -t: fetch each frame one frame late (pipelined,
-//                     as the device does); hashes must not change
+//     -t              draw on two threads, as the device draws on both
+//                     cores; hashes must not change
 //     -k N            frame skipping: ask to render only frames whose number
 //                     is a multiple of N (taken at the frame's start); the
 //                     frames not drawn are left out of the CRC log and hash
@@ -29,7 +23,7 @@
 //
 // Output (stdout): core name, frames, wall time, avg/max ms per frame, and
 // hashes over every frame's video (vhash) and audio (ahash), so two runs (or
-// two cores) compare with one line. -q prints just "vhash ahash".
+// two builds) compare with one line. -q prints just "vhash ahash".
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -191,15 +185,14 @@ static void* worker_main(void* h) {
 }
 
 static void usage(void) {
-  fprintf(stderr, "usage: snesrun ROM [-n frames] [-i input.txt] [-c crc.txt] [-a audio.raw] [-p F:out.png]... [-s F:state] [-l state -f F] [-t] [-q]\n");
+  fprintf(stderr, "usage: snesrun ROM [-n frames] [-i input.txt] [-c crc.txt] [-a audio.raw] [-p F:out.png]... [-k N] [-t] [-q]\n");
   exit(2);
 }
 
 int main(int argc, char** argv) {
   const char* rom_path = NULL, *crc_path = NULL, *audio_path = NULL;
-  const char* load_path = NULL, *save_path = NULL;
-  int frames = 600, first = 0, save_at = -1, render_every = 1;
-  bool quiet = false, threaded = false, pipelined = false;
+  int frames = 600, render_every = 1;
+  bool quiet = false, threaded = false;
   Snap snaps[64];
   int nsnaps = 0;
 
@@ -208,7 +201,6 @@ int main(int argc, char** argv) {
     if (a[0] != '-') { rom_path = a; continue; }
     if (strcmp(a, "-q") == 0) { quiet = true; continue; }
     if (strcmp(a, "-t") == 0) { threaded = true; continue; }
-    if (strcmp(a, "-P") == 0) { pipelined = true; continue; }
     if (i + 1 >= argc) usage();
     const char* v = argv[++i];
     switch (a[1]) {
@@ -216,16 +208,7 @@ int main(int argc, char** argv) {
       case 'i': load_input(v); break;
       case 'c': crc_path = v; break;
       case 'a': audio_path = v; break;
-      case 'l': load_path = v; break;
-      case 'f': first = atoi(v); break;
       case 'k': render_every = atoi(v) > 0 ? atoi(v) : 1; break;
-      case 's': {
-        const char* colon = strchr(v, ':');
-        if (!colon) usage();
-        save_at = atoi(v);
-        save_path = colon + 1;
-        break;
-      }
       case 'p': {
         const char* colon = strchr(v, ':');
         if (!colon || nsnaps == 64) usage();
@@ -247,12 +230,6 @@ int main(int argc, char** argv) {
     if (!h || pthread_create(&th, NULL, worker_main, h) != 0) { fprintf(stderr, "no threaded rendering\n"); return 1; }
   }
   if (!snescore_load_owned(rom, rom_len)) { fprintf(stderr, "ROM load failed\n"); return 1; }
-  if (load_path) {
-    int st_len;
-    uint8_t* st = read_file(load_path, &st_len);
-    if (!snescore_load_state(st, st_len)) { fprintf(stderr, "%s: state load failed\n", load_path); return 1; }
-    free(st);
-  }
 
   FILE* crc_f = crc_path ? fopen(crc_path, "w") : NULL;
   FILE* audio_f = audio_path ? fopen(audio_path, "wb") : NULL;
@@ -260,18 +237,10 @@ int main(int argc, char** argv) {
   static int16_t audio[AUDIO_PER_FRAME * 2];
 
   uint32_t vhash = 0, ahash = 0;
-  double prev_dt = 0;
   double total = 0, worst = 0;
   int ev = 0;
   uint16_t pad = 0;
-  for (int f = first; f < first + frames; f++) {
-    if (f == save_at) {
-      uint8_t* st;
-      int n = snescore_save_state(&st);
-      FILE* sf = fopen(save_path, "wb");
-      if (!sf || fwrite(st, 1, n, sf) != (size_t)n || fclose(sf) != 0) { fprintf(stderr, "%s: write failed\n", save_path); return 1; }
-      free(st);
-    }
+  for (int f = 0; f < frames; f++) {
     while (ev < g_nevents && g_events[ev].frame <= f) pad = g_events[ev++].pad;
     snescore_set_pad(pad);
     snescore_skip_render(f % render_every != 0);
@@ -282,24 +251,13 @@ int main(int argc, char** argv) {
     total += dt;
     if (dt > worst) worst = dt;
 
-    bool rendered = snescore_frame_rendered();
-    if (!pipelined) {
-      if (rendered) {
-        int h = snescore_frame(frame);
-        video_frame(f, frame, h, &vhash, crc_f, snaps, nsnaps, dt);
-      }
-    } else {
-      int h = snescore_prev_frame(frame);
-      if (h) video_frame(f - 1, frame, h, &vhash, crc_f, snaps, nsnaps, prev_dt);
-      prev_dt = dt;
+    if (snescore_frame_rendered()) {
+      int h = snescore_frame(frame);
+      video_frame(f, frame, h, &vhash, crc_f, snaps, nsnaps, dt);
     }
     snescore_samples(audio, AUDIO_PER_FRAME);
     ahash = crc32_update(ahash, audio, sizeof(audio));
     if (audio_f) fwrite(audio, sizeof(int16_t), AUDIO_PER_FRAME * 2, audio_f);
-  }
-  if (pipelined && frames > 0 && snescore_frame_rendered()) {
-    int h = snescore_frame(frame);   // the last one
-    video_frame(first + frames - 1, frame, h, &vhash, crc_f, snaps, nsnaps, prev_dt);
   }
   if (crc_f) fclose(crc_f);
   if (audio_f) fclose(audio_f);

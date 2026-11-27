@@ -3,7 +3,7 @@
 # Usage: tests/contact.sh ROM INPUT|- START END STEP OUT.png [runner]
 # (needs ImageMagick's montage)
 set -eu
-rom=$1 input=$2 start=$3 end=$4 step=$5 out=$6 runner=${7:-build/snesrun-ref}
+rom=$1 input=$2 start=$3 end=$4 step=$5 out=$6 runner=${7:-build/snesrun}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 set -- "$rom" -n $((end + 1))

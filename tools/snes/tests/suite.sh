@@ -1,12 +1,12 @@
 #!/bin/sh
 # Runs every ROM in tests/suite.txt through a runner and prints one line each:
 #   <rom> <vhash> <ahash> <avg ms/frame> <max ms/frame>
-# Usage: tests/suite.sh [runner]   (default: build/snesrun-ref)
-# Compare against the reference with: tests/suite.sh build/X | tests/check.sh
+# Usage: tests/suite.sh [runner]   (default: build/snesrun)
+# Compare with the recorded hashes: tests/suite.sh | tests/check.sh
 set -eu
 # extra runner flags (e.g. -t) come from $SNESRUN_ARGS
 cd "$(dirname "$0")/.."
-RUNNER="${1:-build/snesrun-ref}"
+RUNNER="${1:-build/snesrun}"
 [ -d roms/peterlemon ] || tests/fetch_testroms.sh >&2
 grep -v -E '^\s*(#|$)' tests/suite.txt | while read -r rom frames; do
   out=$("$RUNNER" "roms/$rom" -n "$frames" ${SNESRUN_ARGS:-} 2>/dev/null | tail -1) || out=""

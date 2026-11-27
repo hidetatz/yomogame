@@ -1,34 +1,34 @@
 SNES on yomogame: host-side tools
 =================================
 
-The SNES core for the ESP32-S3 lives in src/snes/ (forked from LakeSnes and
-kept bit-exact with it). This directory is the measuring stick it is
-developed against, on the PC.
+The firmware's SNES core is snes9x (src/snes9x, the ndssfc/CATSFC lineage
+as ported to the RP2350 by pico-snesplus, GPLv2+). This directory builds it
+for the PC with a headless runner, to test and measure it there.
 
-lakesnes/       LakeSnes (https://github.com/angelo-wf/LakeSnes, MIT, commit
-                9db90b8), copied unmodified. Reference only; never built for
-                the device.
 ../../src/snes/snescore.h
-                The interface the runner drives. Each core implements it, so
-                they can be swapped at link time and compared frame by frame.
-core_lakesnes.c snescore.h on top of LakeSnes.
+                The core's interface, as the runner and the SNES scene use it
+                (implemented in src/snes9x/yomo_core.c).
 snesrun.c       Headless runner (see the header comment for options):
                 runs N frames, optional input script, per-frame CRCs, PNG
-                snapshots, raw audio, timings, and video/audio hashes.
+                snapshots, raw audio, timings, and video/audio hashes; -t
+                draws on two threads (as the device on two cores), -k N
+                draws every Nth frame.
 tests/          Test-ROM suite. fetch_testroms.sh pulls PeterLemon's SNES
                 test ROMs at a pinned commit into roms/ (not committed: the
-                upstream has no license). golden.txt holds the reference
-                hashes.
+                upstream has no license). golden.txt: their recorded hashes.
+bench/          Game scenarios (games.txt: ROM, input script, frames), with
+                their recorded hashes (golden.txt; golden-skip2.txt with
+                every 2nd frame drawn).
 
-    make                build/snesrun-ref (LakeSnes), build/snesrun (src/snes),
-                        build/snesrun-s9x (src/snes9x: snes9x from pico-snesplus,
-                        the firmware's core; not bit-exact with LakeSnes, no
-                        save states)
-    make check          run the suite with src/snes, compare with tests/golden.txt
-    make bench          the game scenarios (your ROMs), compare with bench/golden.txt
-    make windows        the device benchmark windows from their save states
-    make check-threaded the three above with PPU lines on a second thread,
-                        frames fetched pipelined (as on the device)
-    build/snesrun-ref roms/peterlemon/HelloWorld/HelloWorld.sfc -n 300 -p 299:out/hello.png
+    make                build/snesrun
+    make check          the suite and the games, compared with the recorded hashes
+    make check-threaded the same drawn on two threads: must match too
+    make check-skip     the games drawing every 2nd frame, one and two threads
+    make check-all      all three
+    make bench          the games' timings
+    make golden         record the hashes anew (only for an intended change)
+    build/snesrun roms/peterlemon/HelloWorld/HelloWorld.sfc -n 300 -p 299:out/hello.png
 
-Game ROMs for benchmarking are your own dumps; keep them in roms/ (ignored).
+The hashes are snes9x's own output (not a reference emulator's): the checks
+catch changes, not inaccuracies. Game ROMs are your own dumps; keep them in
+roms/ (ignored). A game missing from roms/ shows as MISSING.

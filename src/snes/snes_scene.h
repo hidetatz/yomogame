@@ -75,9 +75,6 @@ extern "C" void* snes_alloc_slow(size_t n) {
   return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
-extern "C" void* snes_realloc_slow(void* p, size_t n) {
-  return heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-}
 
 namespace yomogame {
 namespace snes {

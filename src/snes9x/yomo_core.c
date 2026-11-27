@@ -1,17 +1,18 @@
 // snescore.h on top of snes9x (the ndssfc/CATSFC lineage, as ported to the
 // RP2350 by pico-snesplus), plus the port functions snes9x expects.
 //
-// Unlike src/snes (LakeSnes), this core renders a frame while it emulates
-// it, scanline blocks at a time, so there is no render worker: the
-// emulation core does everything except mixing the audio, which another
-// core does at any time from the DSP's register state (snescore_mix, under
-// port_sound_lock, as pico-snesplus's MIX_ON_CORE1).
+// The core draws a frame while it emulates it, a block of lines at a time
+// (whenever the PPU's state changes, and at the frame's end). Each block is
+// drawn by both cores (gfx.c, s9x_render_block): the emulation core and a
+// helper (snescore_async_worker) take its strip-sized chunks in turn. The
+// audio is mixed by whoever asks, from the DSP's state at that moment
+// (snescore_mix_mono, under port_sound_lock: pico-snesplus's MIX_ON_CORE1).
 //
 // Rendering goes through pico-snesplus's strip renderer (RENDER_TO_FB): the
-// screen, sub-screen and both depth buffers are 16-row strips in internal
-// RAM, and each finished chunk is copied out to one of three output frames
-// (RGB565, 256 wide, in PSRAM on the device). Frame skipping is per frame:
-// snescore_skip_render before snescore_run_frame.
+// screen, sub-screen and both depth buffers are 8-row strips in internal
+// RAM, a set per core, and each finished chunk is copied out to one of
+// three output frames (RGB565, 256 wide, in PSRAM on the device). Frame
+// skipping is per frame: snescore_skip_render before snescore_run_frame.
 //
 // On the device (SNES_DEVICE_ALLOC): memory through snes_alloc_fast/slow
 // (defined by the scene, src/snes/snes_scene.h); otherwise malloc.
@@ -312,13 +313,6 @@ static bool load(uint8_t* rom, int len) {
   return true;
 }
 
-bool snescore_load(const uint8_t* rom, int len) {
-  uint8_t* copy = port_alloc_psram(len);
-  if (!copy) return false;
-  memcpy(copy, rom, len);
-  return load(copy, len);
-}
-
 bool snescore_load_owned(uint8_t* rom, int len) { return load(rom, len); }
 
 void snescore_skip_render(bool skip) { s_skip_next = skip; }
@@ -397,10 +391,6 @@ void S9X_HOT snescore_mix_mono(int16_t* out, int frames) {
   }
 }
 
-bool snescore_samples_ready(int16_t* out) {
-  snescore_samples(out, 534);
-  return true;
-}
 
 // ------------------------------------------------------------- the rest
 
@@ -410,9 +400,4 @@ uint8_t* snescore_sram(int* size) {
   return Memory.SRAM;
 }
 
-int snescore_save_state(uint8_t** out) { *out = NULL; return 0; }
-bool snescore_load_state(const uint8_t* data, int len) { (void)data; (void)len; return false; }
 
-int snescore_prev_frame(uint16_t* out) { (void)out; return 0; }
-const uint16_t* snescore_prev_frame_ref(int* h) { (void)h; return NULL; }
-const uint16_t* snescore_prev_frame_ready(int* h) { (void)h; return NULL; }
