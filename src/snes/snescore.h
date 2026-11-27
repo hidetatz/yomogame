@@ -81,6 +81,12 @@ const uint16_t* snescore_prev_frame_ready(int* h);
 // being drawn over until then. Use this or the snescore_prev_frame* calls.
 const uint16_t* snescore_latest_frame(int* h);
 
+// snes9x core (src/snes9x) only: the audio rate, set before snescore_init
+// (default 32040), and mono samples mixed on demand at that rate - from any
+// thread, while the emulation runs (the mixer works from the DSP's state).
+void snescore_set_audio_rate(int hz);
+void snescore_mix_mono(int16_t* out, int frames);
+
 #ifdef __cplusplus
 }
 #endif

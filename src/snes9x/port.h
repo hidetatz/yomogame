@@ -1,0 +1,150 @@
+/* This file is part of Snes9x. See LICENSE file. */
+
+#ifndef _PORT_H_
+#define _PORT_H_
+
+/* yomogame build (what pico-snesplus's CMakeLists sets, and its strip
+ * renderer and core-split mixing; see yomo_core.c). */
+#ifndef RENDER_TO_FB
+#define RENDER_TO_FB 1
+#endif
+#ifndef MIX_ON_CORE1
+#define MIX_ON_CORE1 1
+#endif
+#define RIGHTSHIFT_IS_SAR
+#define NO_ZERO_LUT
+/* Xtensa faults on unaligned 16-bit loads: only aligned words directly. */
+#define FAST_ALIGNED_LSB_WORD_ACCESS
+
+#ifdef ESP_PLATFORM
+/* The firmware builds with -Os and without jump tables (ESP-IDF's default);
+ * the emulator wants speed. Applies to everything after this header. */
+#pragma GCC optimize("O2", "jump-tables")
+
+/* The core's printf goes to the scene's log (yomo_core.c), not stdout:
+ * ESP-IDF's stdout on the USB serial port blocks while nothing reads it. */
+#include <stdio.h>
+int s9x_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+#define printf s9x_log
+#endif
+
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/types.h>
+
+#ifdef RETRO_GO
+#include <rg_system.h>
+#endif
+
+#ifndef INLINE
+#define INLINE inline
+#endif
+
+#ifdef PSP
+#define PIXEL_FORMAT BGR555
+#elif defined(PICO_SNESPLUS_HSTX)
+#define PIXEL_FORMAT RGB555
+#else
+#define PIXEL_FORMAT RGB565
+#endif
+/* The above is used to disable the 16-bit graphics mode checks sprinkled
+ * throughout the code, if the pixel format is always 16-bit. */
+
+#if RENDER_TO_FB
+/* Strip renderer: S9xUpdateScreen renders each scanline block in chunks of
+ * this many rows into small SRAM staging strips (screen/sub/Z/subZ, see
+ * port_glue.cpp), then copies the finished rows into the HSTX framebuffer.
+ * Scan-out therefore only ever sees fully-composited pixels — no mid-render
+ * flicker — and ALL per-pixel render traffic (screen, subscreen, both Z
+ * buffers) stays in SRAM. 16 rows ≈ 26 KB of strips (with guard rows). */
+#define S9X_STRIP_ROWS 16
+#endif
+
+/* Pico port: memmap.c, apu.c, ppu.c, gfx.c, soundux.c and dma.c are moved
+ * into SRAM whole (CMakeLists.txt renames each object's .text section to
+ * .time_critical_*), which also drags along their ROM-load, init and reset
+ * code (~15 KB). Tagging a definition with S9X_COLD_INIT puts it in its own
+ * named section that the rename does not touch, so the linker keeps it in
+ * flash. Only for code that never runs during gameplay. */
+#define S9X_COLD_INIT __attribute__((section(".text.s9x_cold_init")))
+
+#include "pixform.h"
+
+#ifndef _WIN32
+
+#ifndef PATH_MAX
+#define PATH_MAX 1024
+#endif
+
+#ifndef _MAX_DIR
+#define _MAX_DIR   PATH_MAX
+#endif
+
+#ifndef _MAX_DRIVE
+#define _MAX_DRIVE 1
+#endif
+
+#ifndef _MAX_FNAME
+#define _MAX_FNAME PATH_MAX
+#endif
+
+#ifndef _MAX_EXT
+#define _MAX_EXT   PATH_MAX
+#endif
+
+#ifndef _MAX_PATH
+#define _MAX_PATH  PATH_MAX
+#endif
+#endif
+
+#define SLASH_STR "/"
+#define SLASH_CHAR '/'
+
+#if defined(__i386__)  || defined(__i486__) || defined(__i586__) || defined(_XBOX1) || defined(__alpha__)
+#define FAST_LSB_WORD_ACCESS
+#elif defined(__MIPSEL__)
+/* On little-endian MIPS, a 16-bit word can be read directly from an address
+ * only if it's aligned. */
+#define FAST_ALIGNED_LSB_WORD_ACCESS
+#endif
+
+#define ABS(X)   ((X) <  0  ? -(X) : (X))
+#ifndef MIN
+#define MIN(A,B) ((A) < (B) ?  (A) : (B))
+#endif
+#ifndef MAX
+#define MAX(A,B) ((A) > (B) ?  (A) : (B))
+#endif
+
+/* Integer square root by Halleck's method, with Legalize's speedup */
+static INLINE int32_t _isqrt(int32_t val)
+{
+   int32_t squaredbit, remainder, root;
+
+   if (val < 1)
+      return 0;
+
+   squaredbit  = 1 << 30;
+   remainder = val;
+   root = 0;
+
+   while (squaredbit > 0)
+   {
+      if (remainder >= (squaredbit | root))
+      {
+         remainder -= (squaredbit | root);
+         root >>= 1;
+         root |= squaredbit;
+      }
+      else
+         root >>= 1;
+      squaredbit >>= 2;
+   }
+
+   return root;
+}
+#endif

@@ -1,0 +1,344 @@
+// snescore.h on top of snes9x (the ndssfc/CATSFC lineage, as ported to the
+// RP2350 by pico-snesplus), plus the port functions snes9x expects.
+//
+// Unlike src/snes (LakeSnes), this core renders a frame while it emulates
+// it, scanline blocks at a time, so there is no render worker: the
+// emulation core does everything except mixing the audio, which another
+// core does at any time from the DSP's register state (snescore_mix, under
+// port_sound_lock, as pico-snesplus's MIX_ON_CORE1).
+//
+// Rendering goes through pico-snesplus's strip renderer (RENDER_TO_FB): the
+// screen, sub-screen and both depth buffers are 16-row strips in internal
+// RAM, and each finished chunk is copied out to one of three output frames
+// (RGB565, 256 wide, in PSRAM on the device). Frame skipping is per frame:
+// snescore_skip_render before snescore_run_frame.
+//
+// On the device (SNES_DEVICE_ALLOC): memory through snes_alloc_fast/slow
+// (defined by the scene, src/snes/snes_scene.h); otherwise malloc.
+#include <stdlib.h>
+#include <string.h>
+
+#include "snes9x.h"
+#include "memmap.h"
+#include "gfx.h"
+#include "display.h"
+#include "ppu.h"
+#include "apu.h"
+#include "soundux.h"
+#include "cpuexec.h"
+#include "port_alloc.h"
+
+#include "../snes/snescore.h"
+
+#if defined(ESP_PLATFORM) && !defined(SNES_DEVICE_ALLOC)
+#define SNES_DEVICE_ALLOC 1
+#endif
+
+#ifdef SNES_DEVICE_ALLOC
+void* snes_alloc_fast(size_t n);
+void* snes_alloc_slow(size_t n);
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#include <esp_attr.h>
+#define S9X_HOT IRAM_ATTR
+#else
+#define S9X_HOT
+#endif
+
+// ------------------------------------------------------------- allocation
+
+void* port_alloc_sram(size_t bytes) {
+#ifdef SNES_DEVICE_ALLOC
+  return snes_alloc_fast(bytes);
+#else
+  return malloc(bytes);
+#endif
+}
+
+void* port_alloc_psram(size_t bytes) {
+#ifdef SNES_DEVICE_ALLOC
+  return snes_alloc_slow(bytes);
+#else
+  return malloc(bytes);
+#endif
+}
+
+void port_alloc_free(void* p) { free(p); }
+
+// ------------------------------------------------------------- log
+
+#ifdef SNES_DEVICE_ALLOC
+#include <stdarg.h>
+void snes_log(const char* line);   // the scene's (Serial, never blocks)
+
+int s9x_log(const char* fmt, ...) {
+  char buf[160];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  snes_log(buf);
+  return n;
+}
+#endif
+
+// ------------------------------------------------------------- sound lock
+
+#ifdef SNES_DEVICE_ALLOC
+static portMUX_TYPE s_snd_mux = portMUX_INITIALIZER_UNLOCKED;
+void S9X_HOT port_sound_lock(void) { portENTER_CRITICAL(&s_snd_mux); }
+void S9X_HOT port_sound_unlock(void) { portEXIT_CRITICAL(&s_snd_mux); }
+#else
+#include <pthread.h>
+static pthread_mutex_t s_snd_mux = PTHREAD_MUTEX_INITIALIZER;
+void port_sound_lock(void) { pthread_mutex_lock(&s_snd_mux); }
+void port_sound_unlock(void) { pthread_mutex_unlock(&s_snd_mux); }
+#endif
+
+// ------------------------------------------------------------- display
+
+#define STRIP_GUARD_ROWS (S9X_STRIP_ROWS + 1)   // see pico-snesplus port_glue.cpp
+#define NOUT 3
+
+static uint8_t* strip_screen;
+static uint8_t* strip_sub;
+static uint8_t* strip_z;
+static uint8_t* strip_subz;
+
+int s9x_port_max_endy = SNES_HEIGHT_EXTENDED - 1;
+uint8_t* s9x_port_objonline;
+
+static uint16_t* s_out[NOUT];         // output frames, SNESCORE_W x SNESCORE_H
+static int s_out_h[NOUT];
+static int s_draw = -1;               // frame being drawn now, -1 if skipped
+static volatile int s_ready = -1;     // newest finished frame not yet taken
+static volatile int s_held = -1;      // last frame taken (the display's)
+static int s_last = -1;               // newest finished frame (snescore_frame)
+static bool s_skip_next;
+static bool s_rendered;
+
+void S9X_HOT s9x_port_strip_repoint(uint32_t row) {
+  GFX.Screen = strip_screen - (size_t)row * SNES_WIDTH * 2;
+  GFX.SubScreen = strip_sub - (size_t)row * SNES_WIDTH * 2;
+  GFX.ZBuffer = strip_z - (size_t)row * SNES_WIDTH;
+  GFX.SubZBuffer = strip_subz - (size_t)row * SNES_WIDTH;
+}
+
+void S9X_HOT s9x_port_strip_copyout(uint32_t start_row, uint32_t end_row) {
+  if (s_draw < 0 || end_row >= SNESCORE_H) return;
+  memcpy(s_out[s_draw] + start_row * SNESCORE_W, strip_screen, (end_row - start_row + 1) * SNES_WIDTH * 2);
+}
+
+// The tile writers read (never write: those pixels are masked) up to 7
+// pixels left of a tile clipped at x = 0, which on a strip's first row is
+// before the strip; a pad keeps that inside the allocation.
+#define STRIP_PAD 16
+
+static uint8_t* strip_alloc(size_t bytes) {
+  uint8_t* p = port_alloc_sram(STRIP_PAD + bytes);
+  if (!p) return NULL;
+  memset(p, 0, STRIP_PAD);
+  return p + STRIP_PAD;
+}
+
+bool S9xInitDisplay(void) {
+  GFX.Pitch = SNES_WIDTH * 2;
+  GFX.ZPitch = SNES_WIDTH;
+  // hottest first (see pico-snesplus): main Z, screen, sub Z, sub-screen
+  strip_z = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH);
+  strip_screen = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
+  strip_subz = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH);
+  strip_sub = strip_alloc((size_t)STRIP_GUARD_ROWS * SNES_WIDTH * 2);
+  s9x_port_objonline = port_alloc_psram((size_t)SNES_HEIGHT_EXTENDED * 128);
+  GFX.Screen = strip_screen;
+  GFX.SubScreen = strip_sub;
+  GFX.ZBuffer = strip_z;
+  GFX.SubZBuffer = strip_subz;
+  return strip_screen && strip_sub && strip_z && strip_subz && s9x_port_objonline;
+}
+
+void S9xDeinitDisplay(void) {}
+
+// ------------------------------------------------------------- input
+
+static uint32_t s_pad;   // snes9x bit layout
+
+uint32_t S9xReadJoypad(int32_t port) { return port == 0 ? s_pad : 0; }
+bool S9xReadMousePosition(int32_t which, int32_t* x, int32_t* y, uint32_t* buttons) {
+  (void)which; (void)x; (void)y; (void)buttons;
+  return false;
+}
+bool S9xReadSuperScopePosition(int32_t* x, int32_t* y, uint32_t* buttons) {
+  (void)x; (void)y; (void)buttons;
+  return false;
+}
+bool JustifierOffscreen(void) { return true; }
+void JustifierButtons(uint32_t* b) { (void)b; }
+
+void snescore_set_pad(uint16_t pad) {
+  static const uint32_t map[12] = {
+    SNES_B_MASK, SNES_Y_MASK, SNES_SELECT_MASK, SNES_START_MASK,
+    SNES_UP_MASK, SNES_DOWN_MASK, SNES_LEFT_MASK, SNES_RIGHT_MASK,
+    SNES_A_MASK, SNES_X_MASK, SNES_TL_MASK, SNES_TR_MASK,
+  };
+  uint32_t v = 0;
+  for (int i = 0; i < 12; i++)
+    if (pad & (1u << i)) v |= map[i];
+  s_pad = v;
+}
+
+// ------------------------------------------------------------- core
+
+static int s_rate = 32040;
+
+const char* snescore_name(void) { return "snes9x"; }
+
+void snescore_set_audio_rate(int hz) { s_rate = hz; }
+
+bool snescore_init(void) {
+  memset(&Settings, 0, sizeof(Settings));
+  Settings.CyclesPercentage = 100;
+  Settings.H_Max = SNES_CYCLES_PER_SCANLINE;
+  Settings.HBlankStart = (256 * Settings.H_Max) / SNES_HCOUNTER_MAX;
+  Settings.FrameTimePAL = 20000;
+  Settings.FrameTimeNTSC = 16667;
+  Settings.ControllerOption = SNES_JOYPAD;
+  Settings.SoundPlaybackRate = s_rate;
+  Settings.SoundInputRate = s_rate;
+  Settings.SoundBufferSize = 1024;
+  Settings.InterpolatedSound = false;
+  Settings.APUEnabled = true;
+  Settings.Shutdown = true;
+
+  // the 64KB APU RAM first, while internal RAM is least fragmented
+  if (!S9xInitAPU()) return false;
+  if (!S9xInitMemory()) return false;
+  if (!S9xInitSound(0, 0)) return false;
+  S9xSetPlaybackRate(s_rate);
+  for (int i = 0; i < NOUT; i++) {
+    s_out[i] = port_alloc_psram(SNESCORE_W * SNESCORE_H * sizeof(uint16_t));
+    if (!s_out[i]) return false;
+    memset(s_out[i], 0, SNESCORE_W * SNESCORE_H * sizeof(uint16_t));
+  }
+  return true;
+}
+
+static bool load(uint8_t* rom, int len) {
+  Memory.ROM = rom;
+  Memory.ROM_AllocSize = len;
+  Memory.ROM_Offset = 0;
+  Memory.ROMReadOnly = false;
+  if (!LoadROM(NULL)) return false;
+  if (Settings.SDD1 || Settings.SPC7110) return false;   // not built in
+  if (!S9xInitDisplay() || !S9xInitGFX()) return false;
+  S9xReset();
+  if (Memory.SRAMSize) memset(Memory.SRAM, 0, (size_t)Memory.SRAMMask + 1);
+  return true;
+}
+
+bool snescore_load(const uint8_t* rom, int len) {
+  uint8_t* copy = port_alloc_psram(len);
+  if (!copy) return false;
+  memcpy(copy, rom, len);
+  return load(copy, len);
+}
+
+bool snescore_load_owned(uint8_t* rom, int len) { return load(rom, len); }
+
+void snescore_skip_render(bool skip) { s_skip_next = skip; }
+
+// A buffer that is neither the display's nor waiting to be taken by it.
+static int free_out(void) {
+  int ready = s_ready, held = s_held;
+  for (int i = 0; i < NOUT; i++)
+    if (i != ready && i != held) return i;
+  return -1;
+}
+
+void S9X_HOT snescore_run_frame(void) {
+  s_draw = s_skip_next ? -1 : free_out();
+  IPPU.RenderThisFrame = s_draw >= 0;
+  s_rendered = s_draw >= 0;
+  S9xMainLoop();
+  if (s_draw >= 0) {
+    int h = PPU.ScreenHeight ? PPU.ScreenHeight : SNES_HEIGHT;
+    if (h < SNESCORE_H) memset(s_out[s_draw] + h * SNESCORE_W, 0, (SNESCORE_H - h) * SNESCORE_W * 2);
+    s_out_h[s_draw] = h;
+    s_last = s_draw;
+    s_ready = s_draw;   // replaces an older frame the display didn't take
+    s_draw = -1;
+  }
+}
+
+bool snescore_frame_rendered(void) { return s_rendered; }
+bool snescore_render_idle(void) { return free_out() >= 0; }
+
+const uint16_t* snescore_latest_frame(int* h) {
+  int r = s_ready;
+  if (r < 0) return NULL;
+  s_held = r;
+  s_ready = -1;
+  *h = s_out_h[r];
+  return s_out[r];
+}
+
+int snescore_frame(uint16_t* out) {
+  if (s_last < 0) {
+    memset(out, 0, SNESCORE_W * SNESCORE_H * 2);
+    return SNES_HEIGHT;
+  }
+  memcpy(out, s_out[s_last], SNESCORE_W * SNESCORE_H * 2);
+  return s_out_h[s_last];
+}
+
+// ------------------------------------------------------------- audio
+
+// Stereo at the playback rate, straight from the mixer (callable from
+// another core while the emulation runs).
+void snescore_samples(int16_t* out, int frames) {
+  while (frames > 0) {
+    int n = frames < 64 ? frames : 64;
+    port_sound_lock();
+    S9xMixSamples(out, n * 2);
+    port_sound_unlock();
+    out += n * 2;
+    frames -= n;
+  }
+}
+
+// Mono at the playback rate (snescore_set_audio_rate), for the device's
+// audio task.
+void S9X_HOT snescore_mix_mono(int16_t* out, int frames) {
+  int16_t st[64 * 2];
+  while (frames > 0) {
+    int n = frames < 64 ? frames : 64;
+    port_sound_lock();
+    S9xMixSamples(st, n * 2);
+    port_sound_unlock();
+    for (int i = 0; i < n; i++) out[i] = (int16_t)((st[2 * i] + st[2 * i + 1]) >> 1);
+    out += n;
+    frames -= n;
+  }
+}
+
+bool snescore_samples_ready(int16_t* out) {
+  snescore_samples(out, 534);
+  return true;
+}
+
+// ------------------------------------------------------------- the rest
+
+uint8_t* snescore_sram(int* size) {
+  if (!Memory.SRAMSize) { *size = 0; return NULL; }
+  *size = (int)Memory.SRAMMask + 1;
+  return Memory.SRAM;
+}
+
+int snescore_save_state(uint8_t** out) { *out = NULL; return 0; }
+bool snescore_load_state(const uint8_t* data, int len) { (void)data; (void)len; return false; }
+
+void* snescore_async_enable(void) { return NULL; }
+void snescore_async_worker(void* handle) { (void)handle; }
+int snescore_prev_frame(uint16_t* out) { (void)out; return 0; }
+const uint16_t* snescore_prev_frame_ref(int* h) { (void)h; return NULL; }
+const uint16_t* snescore_prev_frame_ready(int* h) { (void)h; return NULL; }

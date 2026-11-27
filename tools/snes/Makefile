@@ -12,7 +12,20 @@ YOMO_DIR := ../../src/snes
 YOMO_SRC := $(wildcard $(YOMO_DIR)/*.c)
 YOMO_OBJ := $(patsubst $(YOMO_DIR)/%.c,$(BUILD)/yomo/%.o,$(YOMO_SRC))
 
-all: $(BUILD)/snesrun-ref $(BUILD)/snesrun
+# snes9x (src/snes9x, from pico-snesplus): build/snesrun-s9x
+S9X_DIR := ../../src/snes9x
+S9X_SRC := $(wildcard $(S9X_DIR)/*.c)
+S9X_OBJ := $(patsubst $(S9X_DIR)/%.c,$(BUILD)/s9x/%.o,$(S9X_SRC))
+S9X_DEFS :=
+
+all: $(BUILD)/snesrun-ref $(BUILD)/snesrun $(BUILD)/snesrun-s9x
+
+$(BUILD)/snesrun-s9x: $(BUILD)/snesrun.o $(S9X_OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+$(BUILD)/s9x/%.o: $(S9X_DIR)/%.c $(wildcard $(S9X_DIR)/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(S9X_DEFS) -w -c -o $@ $<
 
 $(BUILD)/snesrun: $(BUILD)/snesrun.o $(YOMO_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread

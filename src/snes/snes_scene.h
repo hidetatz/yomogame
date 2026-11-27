@@ -4,13 +4,13 @@
 #include <SD.h>
 #include <LittleFS.h>
 #include <FS.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <strings.h>
 #include <esp_heap_caps.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <freertos/stream_buffer.h>
 
 #include <TFT_eSPI.h>
 #include <driver/spi_master.h>
@@ -25,18 +25,45 @@
 #include "../nes/hw_config.h"
 #include "snescore.h"
 
-// --- core allocation hooks (src/snes/snes_alloc.h), single TU via yomogame.h ---
+// Log output that never waits. The USB serial port counts as connected
+// whenever the cable is in, even with no program reading it; then a write
+// to the full TX buffer blocks for up to 100ms (a hitch every 5s from the
+// frame-rate log), and Serial.flush() never returned on a cold boot. So a
+// line goes out only if it fits the buffer right now, else it is dropped.
+static void snes_write(const char* buf, int n) {
+  if (n > 0 && Serial.availableForWrite() >= n) Serial.write((const uint8_t*)buf, n);
+}
+
+static void snes_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void snes_logf(const char* fmt, ...) {
+  char buf[256];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  snes_write(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
+}
+
+// The core's log lines.
+extern "C" void snes_log(const char* line) { snes_write(line, strlen(line)); }
+
+// --- core allocation hooks (src/snes9x/yomo_core.c), single TU via yomogame.h ---
 //
-// The hottest memory goes to internal RAM: WRAM (in the 128KB+ Snes struct)
-// and the renderer's tables/scratch (13KB). ARAM and both VRAMs live in
-// PSRAM (apu.c, ppu.c): measured no slower, and the LCD's DMA buffers need
-// internal RAM from the same block as WRAM.
-// Whatever doesn't fit falls back to PSRAM (slower, still correct). Nothing
-// is freed: the SNES scene runs until reset.
+// The core (snes9x, src/snes9x) asks for internal RAM for its hottest
+// buffers (APU RAM, WRAM, the memory map, the render strips) and PSRAM for
+// the rest (VRAM, tile cache, ROM, output frames). Whatever doesn't fit in
+// internal RAM falls back to PSRAM (slower, still correct). Nothing is
+// freed: the SNES scene runs until reset.
+// kSnesReserve of internal RAM is always left over: the scene's task stacks,
+// SD writes (.srm saves) and the drivers need it after the core is up.
+static constexpr size_t kSnesReserve = 24 * 1024;
+
 extern "C" void* snes_alloc_fast(size_t n) {
-  void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (p) return p;
-  Serial.printf("[snes] %u bytes fell back to PSRAM\n", (unsigned)n);
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= n + kSnesReserve) {
+    void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (p) return p;
+  }
+  snes_logf("[snes] %u bytes fell back to PSRAM\n", (unsigned)n);
   return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
@@ -58,10 +85,12 @@ static void IRAM_ATTR snes_lcd_pre_cb(spi_transaction_t* t) {
   gpio_set_level((gpio_num_t)TFT_DC, (int)(intptr_t)t->user);
 }
 
-// Pick a .sfc/.smc ROM from SD /snes/, then run the SNES core (src/snes):
-// emulation on a core-1 task, PPU lines rendered by a worker on core 0
-// (snescore_async_*), frames shown one frame late (snescore_prev_frame_ref)
-// by a core-0 display task that sends them to the LCD with DMA.
+// Pick a .sfc/.smc ROM from SD /snes/, then run the SNES core (snes9x,
+// src/snes9x): emulation (CPU, SPC700 and rendering) on a core-1 task paced
+// to 60 frames a second, drawing every other frame (30fps; more are skipped
+// while it runs late); the frames go to the LCD with DMA from a core-0
+// display task, and the audio is mixed on core 0 by the audio task itself
+// (snescore_mix_mono), from the DSP's state at that moment.
 //
 // Buttons: yomogame has A, B, START, SELECT and the d-pad. A/B are the
 // SNES's B/Y (the face buttons most games lean on: jump and run/attack).
@@ -134,12 +163,9 @@ class SnesScene : public Scene {
     static constexpr int kNameMax = 256;                 // FAT long names fit whole
     static constexpr int kRows = 6;
     static constexpr int kLcdRows = 8;                   // LCD DMA chunk: 8 lines (4KB)
-    static constexpr int kSnesSamples = 534;             // per frame at 32040Hz (as tools/snes)
     static constexpr int kOutRate = 22050;               // audio engine rate (mono)
-    static constexpr int kNominalOut = kSnesSamples * kOutRate / 32040;   // 367
-    static constexpr int kMaxOut = kOutRate / 10;        // 100ms per frame at most
-    static constexpr size_t kRingBytes = 8192;           // ~185ms of audio
-    static constexpr size_t kPaceBytes = 4096;           // above this, run at real speed
+    static constexpr uint32_t kFrameUs = 16639;          // NTSC: 60.099 frames/s
+    static constexpr int kMaxSkip = 3;                   // frames skipped in a row at most
 
     State state_{State::DEAD};
     TFT_eSPI* screen_{nullptr};
@@ -157,28 +183,21 @@ class SnesScene : public Scene {
     // emulation task (core 1)
     TaskHandle_t emu_task_{nullptr};
     uint32_t run_index_{0};
-    uint32_t last_frame_us_{0};
+    volatile bool running_{false};   // audio: mix from the core
     bool select_alone_{false};
     int select_tap_frames_{0};
     uint32_t sram_seen_{0}, sram_saved_{0};
 
     // display task (core 0): one frame at a time, handed over by the emulation
     TaskHandle_t disp_task_{nullptr};
-    TaskHandle_t ppu_task_{nullptr};
     const uint16_t* disp_src_{nullptr};
     int disp_h_{0};
     volatile bool disp_busy_{false};
     volatile uint32_t disp_us_{0}, disp_frames_{0};   // for log_perf
+    uint32_t shown_total_{0};                          // frames sent to the LCD
+    int fps_drawn_[2]{-1, -1};                         // what the readout shows
     volatile int disp_lit_{0};
     int shown_h_{0};
-
-    // audio (buffers in PSRAM: internal RAM is all the emulation's)
-    StreamBufferHandle_t audio_ring_{nullptr};
-    StaticStreamBuffer_t audio_ring_ctl_;
-    uint8_t* audio_ring_mem_{nullptr};
-    int16_t* audio_stereo_{nullptr};
-    int16_t* audio_mono_{nullptr};
-    int16_t last_sample_{0};
 
     /* ---- ROM list ---- */
 
@@ -289,25 +308,23 @@ class SnesScene : public Scene {
     static void check_heap(const char* when) {
 #ifdef SNES_AUTOSTART
       bool ok = heap_caps_check_integrity_all(true);
-      Serial.printf("[snes] heap %s: %s\n", when, ok ? "ok" : "CORRUPT");
-      Serial.flush();
+      // (no Serial.flush: on a cold boot with no program reading the USB
+      // serial port it never returned)
+      snes_logf("[snes] heap %s: %s\n", when, ok ? "ok" : "CORRUPT");
 #endif
     }
 
     static void log_heap(const char* when) {
-      Serial.printf("[snes] %s: internal free %u (largest %u), psram free %u\n", when,
+      snes_logf("[snes] %s: internal free %u (largest %u), psram free %u\n", when,
                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                     heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-#ifdef SNES_AUTOSTART
-      heap_caps_print_heap_info(MALLOC_CAP_INTERNAL);
-#endif
     }
 
     // development builds: trace the first few frames
     static void trace(const char* what, uint32_t n) {
 #ifdef SNES_AUTOSTART
-      if (n < 3) { Serial.printf("[snes] %s %u\n", what, (unsigned)n); Serial.flush(); }
+      if (n < 3) { snes_logf("[snes] %s %u\n", what, (unsigned)n); }
 #endif
     }
 
@@ -336,41 +353,31 @@ class SnesScene : public Scene {
       f.close();
 
       LittleFS.end();   // mounted for the boot chime; this scene never returns
+      // The LCD's DMA buffers first: the core takes all the internal RAM it can.
+      if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
       log_heap("before core");
       check_heap("before init");
+      snescore_set_audio_rate(kOutRate);
       if (!snescore_init()) { show_error(s, "OUT OF MEMORY"); return; }
       check_heap("after init");
       if (!snescore_load_owned(rom, (int)len)) { show_error(s, "UNSUPPORTED ROM"); return; }
       check_heap("after load");
       load_sram();
       check_heap("after sram");
-      void* worker = snescore_async_enable();
-      check_heap("after async");
-      if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
       log_heap("after core");
-
-      audio_ring_mem_ = (uint8_t*)heap_caps_malloc(kRingBytes + 1, MALLOC_CAP_SPIRAM);
-      audio_stereo_ = (int16_t*)heap_caps_malloc(kSnesSamples * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-      audio_mono_ = (int16_t*)heap_caps_malloc(kMaxOut * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-      if (!audio_ring_mem_ || !audio_stereo_ || !audio_mono_) { show_error(s, "OUT OF MEMORY"); return; }
-      audio_ring_ = xStreamBufferCreateStatic(kRingBytes, 1, audio_ring_mem_, &audio_ring_ctl_);
 
       s.fillScreen(TFT_BLACK);
       state_ = State::RUN;
+      running_ = true;
       ctx.audio.set_source(&SnesScene::audio_fill, this);
 
-      // Core 0: the render worker spins waiting for lines (so that core's
-      // idle-task watchdog goes off); at priority 1 everything else there
-      // (audio, display, system) preempts it.
-      disableCore0WDT();
       bool ok =
         // stacks measured (stack headroom in the dev build's log) plus margin;
         // the emulation task also writes .srm saves to SD
-        xTaskCreatePinnedToCore([](void* h) { snescore_async_worker(h); }, "snesppu", 2048, worker, 1, &ppu_task_, 0) == pdPASS &&
         xTaskCreatePinnedToCore(&SnesScene::disp_trampoline, "snesdisp", 2560, this, 3, &disp_task_, 0) == pdPASS &&
         xTaskCreatePinnedToCore(&SnesScene::emu_trampoline, "snes", 4608, this, 2, &emu_task_, 1) == pdPASS;
       log_heap("running");
-      if (!ok) { Serial.println("[snes] task creation failed"); show_error(s, "OUT OF MEMORY"); return; }
+      if (!ok) { snes_logf("[snes] task creation failed\n"); show_error(s, "OUT OF MEMORY"); return; }
     }
 
     /* ---- battery-backed SRAM ---- */
@@ -413,7 +420,7 @@ class SnesScene : public Scene {
         bool ok = f && f.write(ram, size) == (size_t)size;
         if (f) f.close();
         if (ok) sram_saved_ = c;
-        Serial.printf("[snes] save %s (%d bytes): %s\n", srm_path_, size, ok ? "ok" : "FAILED");
+        snes_logf("[snes] save %s (%d bytes): %s\n", srm_path_, size, ok ? "ok" : "FAILED");
       }
       sram_seen_ = c;
     }
@@ -451,130 +458,112 @@ class SnesScene : public Scene {
     }
     bool select_held_{false};
 
+    // 60 frames a second against the clock: a frame that ends early waits
+    // for its slot; one that ends late is followed by the next straight
+    // away (and the frames after it skip drawing, kMaxSkip in a row at
+    // most, until it has caught up). More than 100ms behind, the schedule is
+    // reset rather than caught up with (slowdown, not a fast-forward).
     void emu_loop() {
-      last_frame_us_ = micros();
+      uint32_t next = micros();
+      int skipped = 1;       // frames not drawn since the last drawn one
+      int since_yield = 0;
       for (;;) {
         uint32_t t0 = micros();
         snescore_set_pad(read_pad());
 
-        // No waiting for the display: the frame run now may draw into the
-        // field it is still sending (two frames old), but the LCD transfer
-        // (~0.12ms/line) runs ahead of line rendering (~0.2ms/line), so it
-        // reads each line before it is redrawn; at worst a frame would show
-        // a few newer lines at the bottom. The emulation itself never
-        // depends on the display.
-        uint32_t t1 = micros();
-        // Automatic frame skipping: draw this frame only if the render core
-        // isn't more than one frame behind; otherwise it would hold the
-        // emulation up. (Emulation is the same either way; skipping applies
-        // from the frame's start, whole frames at a time.)
-        snescore_skip_render(!snescore_render_idle());
+        // Every other frame is drawn (30fps); while running late, only after
+        // kMaxSkip skipped ones. Only with an output frame free (the display
+        // holds one, one may be waiting for it).
+        int32_t late = (int32_t)(t0 - next);
+        bool draw = skipped >= 1 && (late < (int32_t)kFrameUs || skipped >= kMaxSkip);
+        draw = draw && snescore_render_idle();
+        snescore_skip_render(!draw);
         trace("run", run_index_);
         snescore_run_frame();
         run_index_++;
         trace("ran", run_index_);
+        skipped = snescore_frame_rendered() ? 0 : skipped + 1;
+        uint32_t t1 = micros();
+
+        // The newest drawn frame, once the display has sent the last one.
+        if (!disp_busy_) {
+          int h = 0;
+          const uint16_t* frame = snescore_latest_frame(&h);
+          if (frame) {
+            disp_src_ = frame;
+            disp_h_ = h;
+            disp_busy_ = true;
+            xTaskNotifyGive(disp_task_);
+          }
+        }
+        poll_sram();
         uint32_t t2 = micros();
 
-        int h = 0;
-        const uint16_t* frame = snescore_latest_frame(&h);   // the newest drawn frame; never waits
-        if (frame && !disp_busy_) {
-          disp_src_ = frame;
-          disp_h_ = h;
-          disp_busy_ = true;
-          xTaskNotifyGive(disp_task_);
+        next += kFrameUs;
+        int32_t ahead = (int32_t)(next - t2);
+        if (ahead > 0) {
+          // sleep through most of it (the shell's loop task and other core-1
+          // work run then), spin the rest
+          if (ahead > 2000) vTaskDelay(pdMS_TO_TICKS((ahead - 1000) / 1000));
+          while ((int32_t)(next - micros()) > 0) {}
+          since_yield = 0;
+        } else {
+          if (ahead < -100000) next = t2;
+          if (++since_yield >= 8) { vTaskDelay(1); since_yield = 0; }
         }
         uint32_t t3 = micros();
-
-        push_audio();
-        uint32_t t4 = micros();
-        poll_sram();
-        vTaskDelay(1);   // the shell's loop task and other core-1 work
-        uint32_t t5 = micros();
-        perf_[0] += t1 - t0;   // input
-        perf_[1] += t2 - t1;   // emulation
-        perf_[2] += t3 - t2;   // waiting for the render core (previous frame)
-        perf_[3] += t4 - t3;   // audio
-        perf_[4] += t5 - t4;   // SRAM + yield
+        perf_[0] += t1 - t0;   // emulation (and drawing)
+        if (snescore_frame_rendered()) perf_drawn_us_ += t1 - t0;
+        perf_[1] += t2 - t1;   // display hand-off, SRAM
+        perf_[2] += t3 - t2;   // waiting for the frame's slot
         perf_rendered_ += snescore_frame_rendered();
         log_perf();
       }
     }
 
-    uint32_t perf_[5]{};
+    uint32_t perf_[3]{};
     uint32_t perf_rendered_{0};
+    uint32_t perf_drawn_us_{0};
 
     uint32_t perf_start_us_{0};
     uint32_t perf_frames_{0};
 
-    // Every 5s: average frame time over that span.
+    // Every 5s: frame rate and where the time went over that span.
     void log_perf() {
       uint32_t now = micros();
       if (perf_frames_++ == 0) { perf_start_us_ = now; return; }
       if (now - perf_start_us_ < 5000000) return;
       float n = perf_frames_ - 1;
       float ms = (now - perf_start_us_) / 1000.0f / n;
-      Serial.printf("[snes] %.1f ms/frame (%.1f fps, %.0f%% drawn): input %.1f emu %.1f render-wait %.1f audio %.1f other %.1f\n",
-                    ms, 1000.0f / ms, 100.0f * perf_rendered_ / n, perf_[0] / 1000.0f / n, perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n,
-                    perf_[3] / 1000.0f / n, perf_[4] / 1000.0f / n);
+      uint32_t skipped = (uint32_t)n - perf_rendered_;
+      snes_logf("[snes] %.1f fps (%.0f%% drawn): emu %.1f ms/frame (drawn %.1f, skipped %.1f), other %.1f, idle %.1f\n",
+                    1000.0f / ms, 100.0f * perf_rendered_ / n, perf_[0] / 1000.0f / n,
+                    perf_rendered_ ? perf_drawn_us_ / 1000.0f / perf_rendered_ : 0.0f,
+                    skipped ? (perf_[0] - perf_drawn_us_) / 1000.0f / skipped : 0.0f,
+                    perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n);
 #ifdef SNES_AUTOSTART
-      if (disp_frames_) Serial.printf("[snes]   display: %u frames shown, %.1f ms each, %d non-black pixels in one\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_, disp_lit_);
+      if (disp_frames_) snes_logf("[snes]   display: %u frames shown, %.1f ms each, %d non-black pixels in one\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_, disp_lit_);
 #else
-      if (disp_frames_) Serial.printf("[snes]   display: %u frames shown, %.1f ms each\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_);
+      if (disp_frames_) snes_logf("[snes]   display: %u frames shown, %.1f ms each\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_);
 #endif
 #ifdef SNES_AUTOSTART
-      Serial.printf("[snes]   stack headroom: emu %u disp %u ppu %u, internal free %u\n",
+      snes_logf("[snes]   stack headroom: emu %u disp %u, internal free %u\n",
                     (unsigned)uxTaskGetStackHighWaterMark(emu_task_), (unsigned)uxTaskGetStackHighWaterMark(disp_task_),
-                    (unsigned)uxTaskGetStackHighWaterMark(ppu_task_), heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 #endif
       disp_us_ = disp_frames_ = 0;
       memset(perf_, 0, sizeof(perf_));
       perf_rendered_ = 0;
+      perf_drawn_us_ = 0;
       perf_frames_ = 0;
     }
 
-    // The frame's 534 stereo samples at 32040Hz, as mono at 22050Hz. While
-    // the emulation keeps up, that is 367 samples and the blocking send
-    // paces it to real time; when it is slower, each frame's audio is
-    // stretched over the time the frame really took (slow motion), so the
-    // sound doesn't break up.
-    // The APU runs on core 0 now, a frame or so behind: take every frame of
-    // samples that is ready (usually one), never waiting.
-    void push_audio() {
-      while (snescore_samples_ready(audio_stereo_)) push_audio_frame();
-    }
-
-    void push_audio_frame() {
-      int16_t* stereo = audio_stereo_;
-      int16_t* mono = audio_mono_;
-      uint32_t now = micros();
-      uint32_t dt = now - last_frame_us_;
-      last_frame_us_ = now;
-      int n = kNominalOut;
-      if (xStreamBufferBytesAvailable(audio_ring_) < kPaceBytes) {
-        n = (int)((uint64_t)dt * kOutRate / 1000000);
-        if (n < kNominalOut) n = kNominalOut;
-        if (n > kMaxOut) n = kMaxOut;
-      }
-      // linear interpolation over the frame, 16.16 fixed point
-      uint32_t step = ((uint32_t)(kSnesSamples - 1) << 16) / (uint32_t)(n - 1);
-      for (int i = 0; i < n; i++) {
-        uint32_t pos = i * step;
-        int j = pos >> 16, fr = pos & 0xffff;
-        int a = (stereo[2 * j] + stereo[2 * j + 1]) / 2;
-        int b = j + 1 < kSnesSamples ? (stereo[2 * j + 2] + stereo[2 * j + 3]) / 2 : a;
-        mono[i] = (int16_t)(a + (((b - a) * fr) >> 16));
-      }
-      xStreamBufferSend(audio_ring_, mono, n * sizeof(int16_t), pdMS_TO_TICKS(100));
-    }
-
-    // Core-0 audio task: drain the ring; on underrun hold the last sample.
+    // Core-0 audio task: the core mixes straight into the engine's buffer
+    // (22050Hz mono), whatever the emulation is doing on the other core.
     static void audio_fill(void* ctx, int16_t* buf, int frames) {
       SnesScene* self = static_cast<SnesScene*>(ctx);
-      size_t got = self->audio_ring_ ? xStreamBufferReceive(self->audio_ring_, buf, frames * sizeof(int16_t), 0) : 0;
-      int n = got / sizeof(int16_t);
-      int16_t hold = n > 0 ? buf[n - 1] : self->last_sample_;
-      for (int i = n; i < frames; i++) buf[i] = hold;
-      self->last_sample_ = buf[frames - 1];
+      if (self->running_) snescore_mix_mono(buf, frames);
+      else memset(buf, 0, frames * sizeof(int16_t));
     }
 
     /* ---- display (core 0) ---- */
@@ -651,7 +640,7 @@ class SnesScene : public Scene {
 
     void disp_loop() {
       bool ok = lcd_init();
-      Serial.printf("[snes] display %s, internal free %u\n", ok ? "on (DMA)" : "FAILED",
+      snes_logf("[snes] display %s, internal free %u\n", ok ? "on (DMA)" : "FAILED",
                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
       if (!ok) {
         // the bus didn't come up: say so on the panel the old way
@@ -661,12 +650,22 @@ class SnesScene : public Scene {
         screen_->drawString("DISPLAY INIT FAILED", SCREEN_W / 2, SCREEN_H / 2, 2);
         vTaskDelete(nullptr);
       }
+      uint32_t fps_t = micros(), fps_run = run_index_, fps_shown = shown_total_;
       for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // wake at least every 250ms for the fps readout
+        bool got = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250)) != 0;
+        uint32_t now = micros();
+        if (now - fps_t >= 1000000) {
+          float sec = (now - fps_t) / 1e6f;
+          draw_fps((int)((run_index_ - fps_run) / sec + 0.5f), (int)((shown_total_ - fps_shown) / sec + 0.5f));
+          fps_t = now, fps_run = run_index_, fps_shown = shown_total_;
+        }
+        if (!got) continue;
         uint32_t t0 = micros();
 #ifndef SNES_NO_DISPLAY
         push_frame(disp_src_, disp_h_);
 #endif
+        shown_total_++;
 #ifdef SNES_AUTOSTART
         if (disp_frames_ == 0) {   // once per log period: is the frame black?
           int lit = 0;
@@ -680,6 +679,54 @@ class SnesScene : public Scene {
       }
     }
 
+    // Frame rate readout in the left border (outside the 256-wide picture,
+    // so it costs the emulation nothing): emulated fps in white above,
+    // shown fps in grey below, 3x5 digits drawn 3x. Sent once a second, only
+    // when a number changed (~1.5KB).
+    static constexpr int kFpsScale = 3, kFpsX = 5, kFpsY = 4;
+    static constexpr int kFpsW = 2 * 3 * kFpsScale + kFpsScale;   // two digits and a gap: 21
+    static constexpr int kFpsLineH = 5 * kFpsScale + 5;           // 20
+    static constexpr int kFpsH = kFpsLineH + 5 * kFpsScale;       // 35
+
+    void draw_fps(int emu, int shown) {
+      if (emu > 99) emu = 99;
+      if (shown > 99) shown = 99;
+      if (emu == fps_drawn_[0] && shown == fps_drawn_[1]) return;
+      fps_drawn_[0] = emu, fps_drawn_[1] = shown;
+      // 3x5 digits, a row per 3 bits (MSB = left)
+      static const uint8_t font[10][5] = {
+        {7, 5, 5, 5, 7}, {2, 6, 2, 2, 7}, {7, 1, 7, 4, 7}, {7, 1, 7, 1, 7}, {5, 5, 7, 1, 1},
+        {7, 4, 7, 1, 7}, {7, 4, 7, 5, 7}, {7, 1, 1, 1, 1}, {7, 5, 7, 5, 7}, {7, 5, 7, 1, 7},
+      };
+      uint16_t* buf = lcd_buf_[0];   // free between frames (this task's)
+      memset(buf, 0, kFpsW * kFpsH * 2);
+      const int vals[2] = {emu, shown};
+      const uint16_t colors[2] = {0xFFFF, 0x8410};   // white, grey (RGB565)
+      for (int line = 0; line < 2; line++) {
+        uint16_t c = (uint16_t)((colors[line] << 8) | (colors[line] >> 8));   // panel byte order
+        int digits[2] = {vals[line] / 10, vals[line] % 10};
+        for (int d = 0; d < 2; d++) {
+          if (d == 0 && digits[0] == 0) continue;   // no leading zero
+          for (int r = 0; r < 5; r++) {
+            for (int col = 0; col < 3; col++) {
+              if (!(font[digits[d]][r] & (4 >> col))) continue;
+              for (int dy = 0; dy < kFpsScale; dy++) {
+                int y = line * kFpsLineH + r * kFpsScale + dy;
+                int x = d * (3 * kFpsScale + kFpsScale) + col * kFpsScale;
+                for (int dx = 0; dx < kFpsScale; dx++) buf[y * kFpsW + x + dx] = c;
+              }
+            }
+          }
+        }
+      }
+      lcd_window(kFpsX, kFpsY, kFpsX + kFpsW - 1, kFpsY + kFpsH - 1);
+      spi_transaction_t t = {};
+      t.length = kFpsW * kFpsH * 16;
+      t.tx_buffer = buf;
+      t.user = (void*)1;
+      spi_device_polling_transmit(lcd_, &t);
+    }
+
     // RGB565 rows (native byte order) to the panel (big-endian) through two
     // small DMA buffers: one is filled while the other is sent.
     void push_frame(const uint16_t* src, int h) {
@@ -687,6 +734,7 @@ class SnesScene : public Scene {
       if (h != shown_h_) {   // 224 <-> 239 lines: clear the bands
         clear_panel();
         shown_h_ = h;
+        fps_drawn_[0] = fps_drawn_[1] = -1;   // the readout went with them
       }
       lcd_window(kOffX, y0, kOffX + kW - 1, y0 + h - 1);
       spi_transaction_t t[2] = {};

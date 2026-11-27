@@ -20,7 +20,10 @@ tests/          Test-ROM suite. fetch_testroms.sh pulls PeterLemon's SNES
                 upstream has no license). golden.txt holds the reference
                 hashes.
 
-    make                build/snesrun-ref (LakeSnes), build/snesrun (src/snes)
+    make                build/snesrun-ref (LakeSnes), build/snesrun (src/snes),
+                        build/snesrun-s9x (src/snes9x: snes9x from pico-snesplus,
+                        the firmware's core; not bit-exact with LakeSnes, no
+                        save states)
     make check          run the suite with src/snes, compare with tests/golden.txt
     make bench          the game scenarios (your ROMs), compare with bench/golden.txt
     make windows        the device benchmark windows from their save states
