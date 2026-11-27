@@ -60,7 +60,7 @@ extern "C" void snes_log(const char* line) { snes_write(line, strlen(line)); }
 // freed: the SNES scene runs until reset.
 // kSnesReserve of internal RAM is always left over: the scene's task stacks,
 // SD writes (.srm saves) and the drivers need it after the core is up.
-static constexpr size_t kSnesReserve = 24 * 1024;
+static constexpr size_t kSnesReserve = 19 * 1024;
 
 extern "C" void* snes_alloc_fast(size_t n) {
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= n + kSnesReserve) {
@@ -395,6 +395,8 @@ class SnesScene : public Scene {
       check_heap("after load");
       load_sram();
       check_heap("after sram");
+      int sram_size;
+      if (snescore_sram(&sram_size)) sram_copy_ = (uint8_t*)heap_caps_malloc(sram_size, MALLOC_CAP_SPIRAM);
       log_heap("after core");
 
       s.fillScreen(TFT_BLACK);
@@ -410,10 +412,11 @@ class SnesScene : public Scene {
       void* helper = snescore_async_enable();
       bool ok =
         // stacks measured (stack headroom in the dev build's log) plus margin;
-        // the emulation task also writes .srm saves to SD
+        // the save task writes .srm saves to SD
         xTaskCreatePinnedToCore([](void* h) { snescore_async_worker(h); }, "snesgfx", 3072, helper, 4, &gfx_task_, 0) == pdPASS &&
         xTaskCreatePinnedToCore(&SnesScene::disp_trampoline, "snesdisp", 2560, this, 5, &disp_task_, 0) == pdPASS &&
-        xTaskCreatePinnedToCore(&SnesScene::emu_trampoline, "snes", 4608, this, 2, &emu_task_, 1) == pdPASS;
+        xTaskCreatePinnedToCore(&SnesScene::emu_trampoline, "snes", 3584, this, 2, &emu_task_, 1) == pdPASS &&
+        xTaskCreatePinnedToCore(&SnesScene::save_trampoline, "snessave", 4096, this, 1, &save_task_, 0) == pdPASS;
       log_heap("running");
       if (!ok) { snes_logf("[snes] task creation failed\n"); show_error(s, "OUT OF MEMORY"); return; }
     }
@@ -441,26 +444,43 @@ class SnesScene : public Scene {
       sram_seen_ = sram_saved_ = crc32(ram, size);
     }
 
+    // Saving runs on its own task, on core 0 at the lowest priority, off the
+    // emulation: some games write the SRAM all the time (Kamaitachi no Yoru
+    // on nearly every page, Zelda on each letter of a name), and an SD write
+    // (~100-300ms) on the emulation's task stalled it each time.
     // Once a second: write the SRAM out once it has changed and then stayed
-    // the same for a second (games write it in bursts).
-    void poll_sram() {
-      if (run_index_ % 60 != 0) return;
+    // the same for a second (games write it in bursts). It is read while the
+    // emulation runs, so what is written is a copy, and only if the copy is
+    // still what was seen a second before (not caught mid-write).
+    uint8_t* sram_copy_{nullptr};
+    TaskHandle_t save_task_{nullptr};
+
+    static void save_trampoline(void* p) { static_cast<SnesScene*>(p)->save_loop(); }
+
+    void save_loop() {
       int size;
       uint8_t* ram = snescore_sram(&size);
-      if (!ram) return;
-      uint32_t c = crc32(ram, size);
+      if (!ram || !sram_copy_) vTaskDelete(nullptr);
+      for (int sec = 0;; sec++) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        uint32_t c = crc32(ram, size);
 #ifdef SNES_AUTOSTART
-      // development: exercise the save path once (writes what was loaded)
-      if (run_index_ == 300) sram_saved_ = ~c, sram_seen_ = c;
+        // development: exercise the save path once (writes what was loaded)
+        if (sec == 5) sram_saved_ = ~c, sram_seen_ = c;
 #endif
-      if (c != sram_saved_ && c == sram_seen_) {
-        File f = SD.open(srm_path_, FILE_WRITE);
-        bool ok = f && f.write(ram, size) == (size_t)size;
-        if (f) f.close();
-        if (ok) sram_saved_ = c;
-        snes_logf("[snes] save %s (%d bytes): %s\n", srm_path_, size, ok ? "ok" : "FAILED");
+        if (c != sram_saved_ && c == sram_seen_) {
+          memcpy(sram_copy_, ram, size);
+          if (crc32(sram_copy_, size) == c) {
+            uint32_t t0 = millis();
+            File f = SD.open(srm_path_, FILE_WRITE);
+            bool ok = f && f.write(sram_copy_, size) == (size_t)size;
+            if (f) f.close();
+            if (ok) sram_saved_ = c;
+            snes_logf("[snes] save %s (%d bytes, %u ms): %s\n", srm_path_, size, (unsigned)(millis() - t0), ok ? "ok" : "FAILED");
+          }
+        }
+        sram_seen_ = c;
       }
-      sram_seen_ = c;
     }
 
     /* ---- emulation (core 1) ---- */
@@ -534,7 +554,6 @@ class SnesScene : public Scene {
             xTaskNotifyGive(disp_task_);
           }
         }
-        poll_sram();
         uint32_t t2 = micros();
 
         next += kFrameUs;
@@ -552,7 +571,7 @@ class SnesScene : public Scene {
         uint32_t t3 = micros();
         perf_[0] += t1 - t0;   // emulation (and drawing)
         if (snescore_frame_rendered()) perf_drawn_us_ += t1 - t0;
-        perf_[1] += t2 - t1;   // display hand-off, SRAM
+        perf_[1] += t2 - t1;   // display hand-off
         perf_[2] += t3 - t2;   // waiting for the frame's slot
         perf_rendered_ += snescore_frame_rendered();
         log_perf();
@@ -594,9 +613,10 @@ class SnesScene : public Scene {
       if (disp_frames_) snes_logf("[snes]   display: %u frames shown, %.1f ms each\n", (unsigned)disp_frames_, disp_us_ / 1000.0f / disp_frames_);
 #endif
 #ifdef SNES_AUTOSTART
-      snes_logf("[snes]   stack headroom: emu %u disp %u gfx %u, internal free %u\n",
+      snes_logf("[snes]   stack headroom: emu %u disp %u gfx %u save %u, internal free %u\n",
                     (unsigned)uxTaskGetStackHighWaterMark(emu_task_), (unsigned)uxTaskGetStackHighWaterMark(disp_task_),
                     (unsigned)uxTaskGetStackHighWaterMark(gfx_task_),
+                    save_task_ ? (unsigned)uxTaskGetStackHighWaterMark(save_task_) : 0u,
                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 #endif
       disp_us_ = disp_frames_ = 0;
