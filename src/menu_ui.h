@@ -40,6 +40,14 @@ constexpr uint16_t kNavy = rgb(0x10131c);
 constexpr uint16_t kNavyDot = rgb(0x1f2433);
 constexpr uint16_t kNavyText = rgb(0x8b93a7);
 
+// The navy ground with its dot grid (aligned to the screen) over a
+// rectangle of g, which sits at screen y oy (0 for the screen itself).
+inline void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
+  g.fillRect(x, y, w, h, kNavy);
+  for (int yy = y + ((8 - (y + oy) % 8) % 8); yy < y + h; yy += 8)
+    for (int xx = x + ((8 - x % 8) % 8); xx < x + w; xx += 8) g.drawPixel(xx, yy, kNavyDot);
+}
+
 enum class Sys : uint8_t { Tetris, Nes, Gb, Snes };
 constexpr int kSysCount = 4;
 

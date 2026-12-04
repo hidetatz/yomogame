@@ -93,13 +93,7 @@ class SelectScene : public Scene {
     bool dirty_{true};
     int anim_key_{-1};
 
-    // The navy ground with its dot grid (aligned to the screen) over a
-    // rectangle of g, which sits at screen y oy.
-    static void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
-      g.fillRect(x, y, w, h, ui::kNavy);
-      for (int yy = y + ((8 - (y + oy) % 8) % 8); yy < y + h; yy += 8)
-        for (int xx = x + ((8 - x % 8) % 8); xx < x + w; xx += 8) g.drawPixel(xx, yy, ui::kNavyDot);
-    }
+    static void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) { ui::ground(g, x, y, w, h, oy); }
 
     void draw(TFT_eSPI& s) {
       ground(s, 0, 0, SCREEN_W, SCREEN_H, 0);
@@ -186,35 +180,33 @@ class SelectScene : public Scene {
 
 inline Scene* make_select_scene() { return new SelectScene(); }
 
-// Logo screen: the yomogi.h mascot image, "YomoGame" below it, and a short
-// Game-Boy-style startup chime (converted offline from sound_raw/pikororon.mp3
-// to data/boot/pikororon.raw -- 22050Hz mono 16-bit PCM, same format as
-// tetris's sound assets). Shown for a fixed 1.5s before the game-select screen.
+// Logo screen: the yomogi.h mascot and YOMOGAME, animated, then the
+// game-select screen. (The startup chime, data/boot/pikororon.raw, is no
+// longer played: waiting for it made the boot slower.)
 class BootScene : public Scene {
   public:
+    // ~1.3s (the "Boot screen" design, played at about twice its speed):
+    // the screen comes on like a CRT (a line across the middle, then opening
+    // up and down to the menus' navy ground), Yomogi (1.5x) bounces up,
+    // YOMOGAME drops in a letter at a time and a shine runs over it, and the
+    // four systems' colors draw out under it. Drawn a step at a time from
+    // tick(). No chime: it held the screen up ~0.9s longer.
     void enter(Context& ctx) override {
       started_ = millis();
-
       TFT_eSPI& s = ctx.screen;
       s.fillScreen(TFT_BLACK);
-
-      const int logo_x = (SCREEN_W - YOMOGI_240X240_WIDTH) / 2;
-      const int logo_y = 70;
-      s.setSwapBytes(true);   // matches tetris_rendering.h's use of the same image data
-      s.pushImage(logo_x, logo_y, YOMOGI_240X240_WIDTH, YOMOGI_240X240_HEIGHT,
-                  yomogi_240x240, YOMOGI_240X240_TRANSPARENT);
-
-      uint16_t light_brown = s.color565(200, 140, 90);
-      s.setTextDatum(MC_DATUM);
-      s.setTextColor(light_brown, TFT_BLACK);
-      s.drawString("YomoGame", SCREEN_W / 2, logo_y + YOMOGI_240X240_HEIGHT + 35, 4);
-
-      play_chime(ctx);
+      cat_ = new TFT_eSprite(&s);
+      if (!cat_->createSprite(kCatW, kCatSpan)) { delete cat_; cat_ = nullptr; }
+      word_ = new TFT_eSprite(&s);
+      if (!word_->createSprite(SCREEN_W, kWordH)) { delete word_; word_ = nullptr; }
     }
 
+    uint16_t overlay_bg() override { return ui::kNavy; }
+
     Scene* tick(Context& ctx) override {
-      if (millis() - started_ >= 2000) {
-        ctx.audio.set_source(nullptr, nullptr);
+      uint32_t t = millis() - started_;
+      animate(ctx.screen, t);
+      if (t >= kDoneMs) {
 #ifdef SNES_AUTOSTART
         return new snes::SnesScene();   // development (env:v2-snes-dev)
 #endif
@@ -223,54 +215,117 @@ class BootScene : public Scene {
       return this;
     }
 
-    void exit(Context& ctx) override {
-      ctx.audio.set_source(nullptr, nullptr);
-      if (chime_) { free(chime_); chime_ = nullptr; }
+    void exit(Context&) override {
+      if (cat_) { cat_->deleteSprite(); delete cat_; cat_ = nullptr; }
+      if (word_) { word_->deleteSprite(); delete word_; word_ = nullptr; }
+    }
+
+  private:
+    static constexpr uint32_t kDoneMs = 1300;   // all drawn by ~1.0s, then held a moment
+    static constexpr int kMidY = SCREEN_H / 2;
+    // Yomogi at 1.5x; its sprite spans the bounce (24px below its place, 6 above)
+    static constexpr int kCatW = YOMOGI_240X240_WIDTH * 3 / 2, kCatH = YOMOGI_240X240_HEIGHT * 3 / 2;
+    static constexpr int kCatX = (SCREEN_W - kCatW) / 2, kCatY = 52, kCatTop = kCatY - 6, kCatSpan = kCatH + 30;
+    // YOMOGAME: the 6x8 font at 4x (24x32), 2px apart
+    static constexpr int kWordY = 134, kWordH = 40, kLetterW = 24, kLetterGap = 2;
+    static constexpr int kWordW = 8 * kLetterW + 7 * kLetterGap, kWordX = (SCREEN_W - kWordW) / 2;
+    static constexpr int kBarY = 186, kBarW = 40, kBarH = 4, kBarGap = 6;
+
+    TFT_eSprite* cat_{nullptr};
+    TFT_eSprite* word_{nullptr};
+    int line_drawn_{0}, open_drawn_{0}, cat_drawn_{-100}, word_key_{-1}, bars_drawn_[4]{};
+
+    void animate(TFT_eSPI& s, uint32_t t) {
+      // 1. a white line across the middle (0-80ms), then the ground opening
+      //    out from it up and down (80-180ms)
+      if (t < 80) {
+        int w = SCREEN_W * (int)t / 80;
+        if (w > line_drawn_) { s.fillRect((SCREEN_W - w) / 2, kMidY - 1, w, 2, TFT_WHITE); line_drawn_ = w; }
+        return;
+      }
+      int open = t >= 180 ? kMidY : kMidY * (int)(t - 80) / 100;
+      if (open > open_drawn_) {
+        int from = open_drawn_ == 0 ? 0 : open_drawn_;
+        if (open_drawn_ == 0) ui::ground(s, 0, kMidY - 1, SCREEN_W, 2, 0);   // over the line
+        ui::ground(s, 0, kMidY - open, SCREEN_W, open - from, 0);
+        ui::ground(s, 0, kMidY + from, SCREEN_W, open - from, 0);
+        open_drawn_ = open;
+      }
+      if (t < 180) return;
+
+      // 2. Yomogi: comes in 24px low (200ms), up to 6px high (300ms), settles (360ms)
+      if (t >= 200 && cat_) {
+        int dy = t < 300 ? 24 - 30 * (int)(t - 200) / 100 : t < 360 ? -6 + 6 * (int)(t - 300) / 60 : 0;
+        dy = dy / 3 * 3;   // in steps, like the design
+        if (dy != cat_drawn_) { draw_cat(dy); cat_drawn_ = dy; }
+      }
+
+      // 3. YOMOGAME, a letter each 40ms from 360ms, and a shine over it at 680-840ms
+      if (t >= 360 && word_) {
+        int key = 0;
+        int st[8];
+        for (int i = 0; i < 8; i++) {
+          int lt = (int)t - 360 - i * 40;
+          st[i] = lt < 0 ? 0 : lt < 25 ? 1 : lt < 120 ? 2 : 3;   // hidden, up and white, white, settled
+          key = key * 4 + st[i];
+        }
+        int shine = -1;   // the letter under the shine
+        if (t >= 680 && t < 840) shine = (int)(t - 680) * 9 / 160;
+        key = key * 16 + (shine + 1);
+        if (key != word_key_) { draw_word(s, st, shine); word_key_ = key; }
+      }
+
+      // 4. the four systems' colors, 30ms apart from 800ms, each over 100ms
+      if (t >= 800) {
+        int x0 = (SCREEN_W - (4 * kBarW + 3 * kBarGap)) / 2;
+        for (int i = 0; i < 4; i++) {
+          int lt = (int)t - 800 - i * 30;
+          int w = lt <= 0 ? 0 : lt >= 100 ? kBarW : kBarW * lt / 100;
+          w = w / 8 * 8;
+          if (w > bars_drawn_[i]) {
+            s.fillRect(x0 + i * (kBarW + kBarGap), kBarY, w, kBarH, ui::theme((ui::Sys)i).accent);
+            bars_drawn_[i] = w;
+          }
+        }
+      }
+    }
+
+    // Yomogi at 1.5x (each pixel the nearest of the image's), dy from its
+    // place, over the ground.
+    void draw_cat(int dy) {
+      ui::ground(*cat_, 0, 0, kCatW, kCatSpan, kCatTop);
+      int oy = kCatY + dy - kCatTop;
+      for (int y = 0; y < kCatH; y++)
+        for (int x = 0; x < kCatW; x++) {
+          uint16_t c = yomogi_240x240[(y * 2 / 3) * YOMOGI_240X240_WIDTH + x * 2 / 3];
+          if (c != YOMOGI_240X240_TRANSPARENT) cat_->drawPixel(x, oy + y, c);
+        }
+      cat_->pushSprite(kCatX, kCatTop);
+    }
+
+    // The word band: each letter in its state, the shine's letter white.
+    void draw_word(TFT_eSPI& s, const int* st, int shine) {
+      TFT_eSprite& g = *word_;
+      ui::ground(g, 0, 0, SCREEN_W, kWordH, kWordY);
+      static const char kWord[] = "YOMOGAME";
+      g.setTextSize(4);
+      g.setTextDatum(TL_DATUM);
+      for (int i = 0; i < 8; i++) {
+        if (st[i] == 0) continue;
+        char ch[2] = {kWord[i], 0};
+        int x = kWordX + i * (kLetterW + kLetterGap), y = st[i] == 1 ? 0 : 4;
+        bool white = st[i] < 3 || i == shine;
+        g.setTextColor(ui::rgb(0x2a3040));
+        g.drawString(ch, x + 2, y + 2, 1);   // shadow
+        g.setTextColor(white ? TFT_WHITE : ui::rgb(0xe6e9f0));
+        g.drawString(ch, x, y, 1);
+      }
+      g.setTextSize(1);
+      g.pushSprite(0, kWordY);
     }
 
   private:
     unsigned long started_{0};
-
-    int16_t* chime_{nullptr};
-    uint32_t chime_len_{0};      // samples
-    volatile uint32_t chime_pos_{0};
-
-    void play_chime(Context& ctx) {
-      if (!LittleFS.begin(false)) {
-        Serial.println("[boot] LittleFS mount failed");
-        return;
-      }
-      File f = LittleFS.open("/boot/pikororon.raw", "r");
-      if (!f) {
-        Serial.println("[boot] pikororon.raw not found");
-        return;
-      }
-      size_t bytes = f.size();
-      chime_ = (int16_t*)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      if (!chime_) { f.close(); return; }
-      f.read((uint8_t*)chime_, bytes);
-      f.close();
-      chime_len_ = bytes / 2;
-      chime_pos_ = 0;
-      ctx.audio.set_source(&fill_trampoline, this);
-    }
-
-    static void fill_trampoline(void* ctx, int16_t* buf, int frames) {
-      static_cast<BootScene*>(ctx)->fill(buf, frames);
-    }
-
-    // Runs on the core-0 audio task. Plays the chime once, then silence.
-    void fill(int16_t* buf, int frames) {
-      uint32_t pos = chime_pos_;
-      int n = 0;
-      if (chime_ && pos < chime_len_) {
-        uint32_t avail = chime_len_ - pos;
-        n = (uint32_t)frames < avail ? frames : (int)avail;
-        memcpy(buf, chime_ + pos, n * sizeof(int16_t));
-        chime_pos_ = pos + n;
-      }
-      for (int i = n; i < frames; i++) buf[i] = 0;
-    }
 };
 
 class MainLoop {
