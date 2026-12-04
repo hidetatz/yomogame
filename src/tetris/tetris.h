@@ -22,6 +22,7 @@
 #include "tetris_logic.h"
 #include "tetris_rendering.h"
 #include "tetris_sound.h"
+#include "tetris_records.h"
 
 namespace yomogame {
 namespace tetris {
@@ -121,6 +122,7 @@ class TetrisScene : public Scene {
     int countdown_step_drawn_{-1};
 
     std::optional<GameResult> last_result_;
+    bool new_best_{false};   // the last game set a record
     unsigned long result_ready_at_{0};
     bool result_drawn_{false};
 
@@ -161,7 +163,8 @@ class TetrisScene : public Scene {
       if (kPanel) {
         s.fillRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x081314));
         s.drawRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x1e3d3b));
-        ui::text(s, "YOMOTETRIS", kPanelX + kPanelW / 2, kPanelY + 12, t.dim, ui::rgb(0x081314), 1, MC_DATUM);
+        ui::text(s, "BEST", kPanelX + 6, kPanelY + 10, t.dim, ui::rgb(0x081314), 1, ML_DATUM);
+        best_drawn_ = -1;
         if (!panel_) {
           panel_ = new TFT_eSprite(&s);
           if (!panel_->createSprite(kWell, kWell)) { delete panel_; panel_ = nullptr; }
@@ -226,7 +229,21 @@ class TetrisScene : public Scene {
                                                              : ui::rgb(0x1e3d3b));
     }
 
+    // The selected mode's best (TetrisRecords) under "BEST" in the panel.
+    int best_drawn_{-1};
+    void draw_best(TFT_eSPI& s) {
+      if (!kPanel) return;
+      int key = (int)selected_mode_;
+      if (key == best_drawn_) return;
+      best_drawn_ = key;
+      char v[16];
+      TetrisRecords::format(selected_mode_, TetrisRecords::get().best(selected_mode_), v, sizeof(v));
+      s.fillRect(kPanelX + 1, kPanelY + 17, kPanelW - 2, 14, ui::rgb(0x081314));
+      ui::text(s, v, kPanelX + 6, kPanelY + 24, TFT_WHITE, ui::rgb(0x081314), 1, ML_DATUM);
+    }
+
     void draw_menu(Context& ctx) {
+      draw_best(ctx.screen);
       if (!row_) return;
       static const char* const modes[3] = {"ENDLESS", "150", "40"};
       int m = selected_mode_ == GameMode::L99999 ? 0 : selected_mode_ == GameMode::L150 ? 1 : 2;
@@ -358,6 +375,7 @@ class TetrisScene : public Scene {
         return;
       }
       last_result_ = r;
+      new_best_ = TetrisRecords::get().record(r);
       result_drawn_ = false;
       result_ready_at_ = millis() + 500;
       state_ = State::RESULT;
@@ -407,6 +425,7 @@ class TetrisScene : public Scene {
       std::string code_str = result.code == GameResultCode::Clear ? "Clear!!" : result.code == GameResultCode::Fail ? "Fail..." : "Canceled";
       uint16_t result_color = result.code == GameResultCode::Clear ? TFT_GREEN : result.code == GameResultCode::Fail ? TFT_ORANGE : TFT_WHITE;
 
+      if (new_best_) { code_str += "  NEW BEST!"; result_color = TFT_YELLOW; }
       s.setTextColor(result_color, TFT_BLACK);
       s.setTextDatum(TC_DATUM);
       s.drawString(code_str.c_str(), dp_.result_sprite_width / 2, dp_.result_result_y_in_sprite, 1);
