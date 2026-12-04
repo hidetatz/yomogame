@@ -14,6 +14,7 @@
 #include <yomogi.h>
 
 #include "board.h"
+#include "battery_badge.h"
 #include "power.h"
 #include "scene.h"
 #include "tetris/tetris.h"
@@ -23,52 +24,18 @@
 
 namespace yomogame {
 
-// Battery percentage readout shown in the corner of the game-select screen.
-// Redraws into its own sprite so the periodic refresh doesn't flicker the
-// rest of the menu. The value comes from Context::power, which the shell
-// polls; this only redraws when it changes (or the menu just redrew).
+// Battery percentage readout shown in the corner of the game-select screen
+// (the games show the same, stacked: battery_badge.h). The value comes from
+// Context::power, which the shell polls; this only redraws when it changes
+// (or the menu just redrew).
 class BatteryIndicator {
   public:
     void tick(TFT_eSPI& s, const power::Status& st, bool force = false) {
-      if (!st.valid) return;
-      bool changed = st.percent != last_pct_ || st.charging != last_charging_;
-      if (!changed && !force && sprite_) return;
-      last_pct_ = st.percent;
-      last_charging_ = st.charging;
-
-      if (!sprite_) {
-        sprite_ = new TFT_eSprite(&s);
-        sprite_->createSprite(kWidth, kHeight);
-      }
-      draw(st.percent, st.charging);
-      sprite_->pushSprite(kX, kY);
+      if (badge_.update(s, st, force)) badge_.sprite()->pushSprite(SCREEN_W - badge_.width() - 4, 4);
     }
 
   private:
-    static constexpr int kWidth = 56, kHeight = 14;
-    static constexpr int kX = SCREEN_W - kWidth - 4, kY = 4; // top-right corner
-
-    TFT_eSprite* sprite_{nullptr};
-    int last_pct_{-1};
-    bool last_charging_{false};
-
-    void draw(int pct, bool charging) {
-      sprite_->fillSprite(TFT_BLACK);
-
-      const int body_w = 20, body_h = 10, body_x = 0, body_y = (kHeight - body_h) / 2;
-      sprite_->drawRect(body_x, body_y, body_w, body_h, TFT_WHITE);
-      sprite_->fillRect(body_x + body_w, body_y + 3, 2, body_h - 6, TFT_WHITE); // terminal nub
-
-      int fill_w = (body_w - 4) * pct / 100;
-      uint16_t fill_color = charging ? TFT_YELLOW : pct <= 20 ? TFT_RED : TFT_GREEN;
-      if (fill_w > 0) sprite_->fillRect(body_x + 2, body_y + 2, fill_w, body_h - 4, fill_color);
-
-      char buf[6];
-      snprintf(buf, sizeof(buf), "%d%%", pct);
-      sprite_->setTextDatum(ML_DATUM);
-      sprite_->setTextColor(charging ? TFT_YELLOW : TFT_WHITE, TFT_BLACK);
-      sprite_->drawString(buf, body_x + body_w + 6, kHeight / 2, 1);
-    }
+    BatteryBadge badge_{BatteryBadge::Layout::Row};
 };
 
 class SelectScene : public Scene {
@@ -255,6 +222,7 @@ class MainLoop {
       for (;;) {
         Scene* next = cur->tick(ctx_);
         if (!cur->owns_overlay()) overlay_.tick(ctx_.screen, TFT_BLACK);
+        if (cur->shell_draws_battery()) draw_game_battery();
 
         if (millis() - last_poll >= kPowerPollMs) {
           last_poll = millis();
@@ -266,6 +234,7 @@ class MainLoop {
           cur->exit(ctx_);
           delete cur;
           ctx_.screen.fillScreen(TFT_BLACK);
+          game_battery_.invalidate();
           cur = next;
           cur->enter(ctx_);
         }
@@ -279,6 +248,18 @@ class MainLoop {
     static constexpr unsigned long kPowerPollMs = 3000;
 
     power::Power power_;
+    BatteryBadge game_battery_{BatteryBadge::Layout::Stacked};
+
+    // The games' battery badge, for scenes that draw the panel from this
+    // task (Tetris), outside the viewport they may have set.
+    void draw_game_battery() {
+      TFT_eSPI& s = ctx_.screen;
+      int32_t vx = s.getViewportX(), vy = s.getViewportY(), vw = s.getViewportWidth(), vh = s.getViewportHeight();
+      bool vd = s.getViewportDatum();
+      s.resetViewport();
+      push_game_battery(game_battery_, s, power_.status());
+      s.setViewport(vx, vy, vw, vh, vd);
+    }
     volui::VolumeOverlay overlay_;
     Context ctx_;
 

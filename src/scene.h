@@ -25,6 +25,10 @@ class Scene {
     virtual Scene* tick(Context&) = 0;
     virtual void exit(Context&) {}
     virtual bool owns_overlay() { return false; }
+    // The shell draws the battery badge right of the picture (battery_badge.h)
+    // for scenes that draw the panel from the shell's task and keep clear of
+    // that spot; scenes with a display task of their own draw it themselves.
+    virtual bool shell_draws_battery() { return false; }
 };
 
 // Defined (inline) in yomogame.h, next to SelectScene, so game scenes (which

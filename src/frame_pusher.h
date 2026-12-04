@@ -9,13 +9,17 @@
 #include <TFT_eSPI.h>
 #include <volume_overlay.h>
 
+#include "battery_badge.h"
+#include "power.h"
+
 namespace yomogame {
 
 // Double-buffered frame handoff for the emulators. The emulator task renders
 // into back() (src_w x src_h) then calls present(); a dedicated core-0 task
 // does the blocking panel push (optionally nearest-neighbour upscaling to
 // dst_w x dst_h) plus the volume overlay, so the emulator never stalls on the
-// display. Frames are dropped if the push can't keep up.
+// display. Frames are dropped if the push can't keep up. With a power::Power,
+// the battery badge is kept up to date beside the picture (battery_badge.h).
 //
 // Buffers hold big-endian RGB565 (pushed with setSwapBytes(false)).
 class FramePusher {
@@ -23,9 +27,11 @@ class FramePusher {
     // Call once, on the task that will call present(). The whole panel is
     // cleared here so any border stays black.
     bool begin(TFT_eSPI& screen, volui::VolumeOverlay* overlay,
-               int src_w, int src_h, int dst_w, int dst_h, int dst_x, int dst_y) {
+               int src_w, int src_h, int dst_w, int dst_h, int dst_x, int dst_y,
+               power::Power* power = nullptr) {
       screen_ = &screen;
       overlay_ = overlay;
+      power_ = power;
       sw_ = src_w; sh_ = src_h;
       dw_ = dst_w; dh_ = dst_h; x_ = dst_x; y_ = dst_y;
       scale_ = (sw_ != dw_) || (sh_ != dh_);
@@ -64,6 +70,8 @@ class FramePusher {
 
     TFT_eSPI* screen_{nullptr};
     volui::VolumeOverlay* overlay_{nullptr};
+    power::Power* power_{nullptr};
+    BatteryBadge battery_{BatteryBadge::Layout::Stacked};
     uint16_t* buf_[2]{nullptr, nullptr};
     int sw_{0}, sh_{0}, dw_{0}, dh_{0}, x_{0}, y_{0};
     bool scale_{false};
@@ -97,6 +105,7 @@ class FramePusher {
         }
 
         if (overlay_) overlay_->tick(*screen_, TFT_BLACK);
+        if (power_) push_game_battery(battery_, *screen_, power_->status());
         busy_ = false;
       }
     }

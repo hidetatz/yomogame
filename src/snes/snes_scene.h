@@ -22,6 +22,7 @@
 #include <volume_overlay.h>
 
 #include "../scene.h"
+#include "../battery_badge.h"
 #include "../nes/hw_config.h"
 #include "snescore.h"
 
@@ -104,6 +105,7 @@ class SnesScene : public Scene {
       overlay_ = &ctx.overlay;
       buttons_ = &ctx.buttons;
       audio_ = &ctx.audio;
+      power_ = &ctx.power;
 
       TFT_eSPI& s = ctx.screen;
       s.fillScreen(TFT_BLACK);
@@ -174,6 +176,7 @@ class SnesScene : public Scene {
     volui::VolumeOverlay* overlay_{nullptr};
     input::Buttons* buttons_{nullptr};
     audio::Audio* audio_{nullptr};
+    power::Power* power_{nullptr};
 
     char roms_[kMaxRoms][kNameMax];
     int rom_count_{0};
@@ -743,6 +746,7 @@ class SnesScene : public Scene {
         // wake at least every 50ms for the volume bar and fps readout
         bool got = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50)) != 0;
         draw_volume();
+        draw_battery();
         uint32_t now = micros();
         if (now - fps_t >= 1000000) {
           float sec = (now - fps_t) / 1e6f;
@@ -856,6 +860,23 @@ class SnesScene : public Scene {
       spi_device_polling_transmit(lcd_, &t);
     }
 
+    // The battery badge right of the picture, as the other games show it
+    // (battery_badge.h): drawn into its sprite (memory only), sent here.
+    BatteryBadge battery_{BatteryBadge::Layout::Stacked};
+
+    void draw_battery() {
+      if (!kGameBattery || !battery_.update(*screen_, power_->status())) return;
+      const uint16_t* px = battery_.pixels();   // big-endian already; PSRAM, so copied for DMA
+      int w = battery_.width(), h = battery_.height();
+      memcpy(lcd_buf_[0], px, w * h * 2);
+      lcd_window(kGameBatteryX, kGameBatteryY, kGameBatteryX + w - 1, kGameBatteryY + h - 1);
+      spi_transaction_t t = {};
+      t.length = w * h * 16;
+      t.tx_buffer = lcd_buf_[0];
+      t.user = (void*)1;
+      spi_device_polling_transmit(lcd_, &t);
+    }
+
     // RGB565 rows (native byte order) to the panel (big-endian) through two
     // small DMA buffers: one is filled while the other is sent.
     void push_frame(const uint16_t* src, int h) {
@@ -865,6 +886,7 @@ class SnesScene : public Scene {
         shown_h_ = h;
         fps_drawn_[0] = fps_drawn_[1] = -1;   // the readout went with them
         if (vol_drawn_ >= 0) vol_drawn_ = -2;  // and the volume bar (redrawn if still shown)
+        battery_.invalidate();                 // and the battery badge
       }
       lcd_window(kOffX, y0, kOffX + kW - 1, y0 + h - 1);
       spi_transaction_t t[2] = {};

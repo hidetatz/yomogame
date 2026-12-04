@@ -81,6 +81,10 @@ class TetrisScene : public Scene {
       return this;
     }
 
+    // It draws from the shell's task, inside its 240x240 viewport: the
+    // shell can draw the battery badge beside it.
+    bool shell_draws_battery() override { return true; }
+
     void exit(Context& ctx) override {
       delete play_; play_ = nullptr;
       ctx.audio.set_source(nullptr, nullptr);

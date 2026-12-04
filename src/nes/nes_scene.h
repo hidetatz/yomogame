@@ -300,7 +300,7 @@ class NesScene : public Scene {
       audio_ring_ = xStreamBufferCreate(8192, 1);   // ~185ms slack @22050
       ctx.audio.set_source(&NesScene::audio_fill, this);
 
-      pusher_.begin(*screen_, overlay_, NESW, NESH, OUTW, OUTH, OFFX, OFFY);   // core-0 display task
+      pusher_.begin(*screen_, overlay_, NESW, NESH, OUTW, OUTH, OFFX, OFFY, &ctx.power);   // core-0 display task
       state_ = State::RUN;
 
       // priority 2 so the emulator preempts the shell/volume tasks; it yields

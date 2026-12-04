@@ -404,7 +404,7 @@ class GbScene : public Scene {
       ctx.audio.set_source(&audio_fill, this);
 
       screen_->fillScreen(TFT_BLACK);   // wipe the ROM picker
-      pusher_.begin(*screen_, overlay_, GBW, GBH, OUTW, OUTH, OFFX, OFFY);
+      pusher_.begin(*screen_, overlay_, GBW, GBH, OUTW, OUTH, OFFX, OFFY, &ctx.power);
       state_ = State::RUN;
       // Background save writer on core 0 at low priority (below the panel
       // push). Without its buffer, saves fall back to writing inline.
