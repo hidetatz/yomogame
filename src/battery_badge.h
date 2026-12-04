@@ -50,6 +50,11 @@ class BatteryBadge {
     // panel was cleared).
     void invalidate() { last_pct_ = -1; }
 
+    // The color around it (black unless set): match what it is drawn on.
+    void set_background(uint16_t bg) {
+      if (bg != bg_) { bg_ = bg; invalidate(); }
+    }
+
     TFT_eSprite* sprite() { return sprite_; }
     const uint16_t* pixels() { return sprite_ ? (const uint16_t*)sprite_->getPointer() : nullptr; }
 
@@ -58,10 +63,11 @@ class BatteryBadge {
     TFT_eSprite* sprite_{nullptr};
     int last_pct_{-1};
     bool last_charging_{false};
+    uint16_t bg_{TFT_BLACK};
 
     void draw(int pct, bool charging) {
       TFT_eSprite& s = *sprite_;
-      s.fillSprite(TFT_BLACK);
+      s.fillSprite(bg_);
 
       const int body_w = 20, body_h = 10;
       const bool row = layout_ == Layout::Row;
@@ -77,7 +83,7 @@ class BatteryBadge {
 
       char buf[6];
       snprintf(buf, sizeof(buf), "%d%%", pct);
-      s.setTextColor(charging ? TFT_YELLOW : TFT_WHITE, TFT_BLACK);
+      s.setTextColor(charging ? TFT_YELLOW : TFT_WHITE, bg_);
       if (row) {
         s.setTextDatum(ML_DATUM);
         s.drawString(buf, body_x + body_w + 6, height() / 2, 1);

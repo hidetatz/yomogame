@@ -25,6 +25,9 @@ class Scene {
     virtual Scene* tick(Context&) = 0;
     virtual void exit(Context&) {}
     virtual bool owns_overlay() { return false; }
+    // What the shell's volume overlay leaves behind when it goes away: the
+    // scene's background there.
+    virtual uint16_t overlay_bg() { return TFT_BLACK; }
     // The shell draws the battery badge right of the picture (battery_badge.h)
     // for scenes that draw the panel from the shell's task and keep clear of
     // that spot; scenes with a display task of their own draw it themselves.

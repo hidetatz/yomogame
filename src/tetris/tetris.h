@@ -14,6 +14,7 @@
 #include <audio.h>
 
 #include "../board.h"
+#include "../menu_ui.h"
 #include "../scene.h"
 
 #include "tetris_common.h"
@@ -62,10 +63,6 @@ class Play {
 class TetrisScene : public Scene {
   public:
     void enter(Context& ctx) override {
-      // The layout (disp_param_240x240) is 240x240; on a wider panel (V2's
-      // 320x240) draw it centred, with the sides left black. The viewport
-      // offsets and clips every draw, sprites included.
-      ctx.screen.setViewport((SCREEN_W - kLayoutW) / 2, (SCREEN_H - kLayoutH) / 2, kLayoutW, kLayoutH);
       sound_ = new Sound(ctx.audio);
       sound_->begin();
       enter_menu(ctx);
@@ -81,13 +78,20 @@ class TetrisScene : public Scene {
       return this;
     }
 
-    // It draws from the shell's task, inside its 240x240 viewport: the
-    // shell can draw the battery badge beside it.
-    bool shell_draws_battery() override { return true; }
+    // The game draws from the shell's task, inside its 240x240 viewport:
+    // the shell can draw the battery badge beside it. The setup screen has
+    // the battery in its header.
+    bool shell_draws_battery() override { return state_ != State::MENU; }
+    uint16_t overlay_bg() override { return state_ == State::MENU ? ui::theme(ui::Sys::Tetris).screen : TFT_BLACK; }
 
     void exit(Context& ctx) override {
+      if (panel_) { panel_->deleteSprite(); delete panel_; panel_ = nullptr; }
+      if (row_) { row_->deleteSprite(); delete row_; row_ = nullptr; }
       delete play_; play_ = nullptr;
       ctx.audio.set_source(nullptr, nullptr);
+      // the audio task may be in the old source's fill() for one more
+      // buffer (256 frames, ~12ms): let it finish before Sound goes
+      vTaskDelay(pdMS_TO_TICKS(30));
       delete sound_; sound_ = nullptr;
       ctx.screen.resetViewport();
     }
@@ -105,9 +109,11 @@ class TetrisScene : public Scene {
 
     input::ButtonState prev_{};
 
-    GameMode selected_mode_{GameMode::L99999};
-    int selected_level_{1};
-    int selected_garbage_{0};
+    // The settings outlive the scene (a new one is made each time Tetris is
+    // picked on the game-select screen): kept until power-off.
+    static inline GameMode selected_mode_{GameMode::L99999};
+    static inline int selected_level_{1};
+    static inline int selected_garbage_{0};
     MenuFocusedItem focused_{MenuFocusedItem::MODE};
     bool menu_dirty_{true};
 
@@ -118,32 +124,136 @@ class TetrisScene : public Scene {
     unsigned long result_ready_at_{0};
     bool result_drawn_{false};
 
+    // The game's layout (disp_param_240x240) is 240x240; on a wider panel
+    // (V2's 320x240) it is drawn centred, with the sides left black. The
+    // viewport offsets and clips every draw, sprites included. The setup
+    // screen uses the whole panel.
+    static void game_viewport(TFT_eSPI& s) {
+      s.resetViewport();
+      s.fillScreen(TFT_BLACK);
+      s.setViewport((SCREEN_W - kLayoutW) / 2, (SCREEN_H - kLayoutH) / 2, kLayoutW, kLayoutH);
+    }
+
+    /* ---- setup screen (the menu design, src/menu_ui.h) ---- */
+
+    static constexpr int kRowX = 12, kRowY0 = 42, kRowPitch = 42;   // label, then its options
+    static constexpr int kChipW = 56, kChipH = 22, kChipGap = 6;
+    // the animated well on the right, where there is room for it (not on V1)
+    static constexpr bool kPanel = SCREEN_W >= 320;
+    static constexpr int kPanelW = 84, kPanelH = 168, kPanelX = SCREEN_W - 14 - kPanelW, kPanelY = 44;
+    static constexpr int kWell = 72;   // the well icon at 3/2
+    // Starting level: the fall-speed table goes well past 20. Garbage: of
+    // the well's 20 rows, at least 5 are left free.
+    static constexpr int kLevelMin = 1, kLevelMax = 20;
+    static constexpr int kGarbageMin = 0, kGarbageMax = 15;
+    ui::KeyRepeat key_left_, key_right_;
+
+    ui::Header header_;
+    TFT_eSprite* panel_{nullptr};
+    int panel_key_{-1};
+
     void enter_menu(Context& ctx) {
-      ctx.screen.fillScreen(TFT_BLACK);
-      render_menu_title(ctx.screen, dp_.menu_title_x_center_in_sprite, dp_.menu_title_y_in_sprite, 2);
-      render_menu_msg(ctx.screen, dp_.menu_msg_x_center_in_sprite, dp_.menu_msg_y_in_sprite, 2);
+      TFT_eSPI& s = ctx.screen;
+      const ui::Theme& t = ui::theme(ui::Sys::Tetris);
+      s.resetViewport();
+      s.fillScreen(t.screen);
+      header_.draw(s, ui::Sys::Tetris, nullptr);
+      if (kPanel) {
+        s.fillRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x081314));
+        s.drawRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x1e3d3b));
+        ui::text(s, "YOMOTETRIS", kPanelX + kPanelW / 2, kPanelY + 12, t.dim, ui::rgb(0x081314), 1, MC_DATUM);
+        if (!panel_) {
+          panel_ = new TFT_eSprite(&s);
+          if (!panel_->createSprite(kWell, kWell)) { delete panel_; panel_ = nullptr; }
+        }
+        panel_key_ = -1;
+      }
+      ui::key_hints(s, 231, t.dim, t.screen, t.key_a, "PLAY", t.key_b, "BACK");
+      if (!row_) {
+        row_ = new TFT_eSprite(&s);
+        if (!row_->createSprite(kRowSpriteW, kRowSpriteH)) { delete row_; row_ = nullptr; }
+      }
+      for (int& k : row_key_) k = -1;
       focused_ = MenuFocusedItem::MODE;
       menu_dirty_ = true;
       prev_ = ctx.buttons.get();
       state_ = State::MENU;
     }
 
+    // The settings' rows are drawn into a sprite and sent whole (drawn on
+    // the panel, each change flickered), and only the rows that changed.
+    static constexpr int kRowSpriteW = kRowX + 3 * kChipW + 2 * kChipGap + 4, kRowSpriteH = kRowPitch - 4;
+    TFT_eSprite* row_{nullptr};
+    int row_key_[3]{-1, -1, -1};
+
+    // One setting: its label (in the accent while focused, with a marker)
+    // and its three options, the selected one filled.
+    void menu_row(TFT_eSprite& s, const char* label, const char* const opts[3], int sel, bool focused) {
+      const ui::Theme& t = ui::theme(ui::Sys::Tetris);
+      int y = 2;
+      s.fillSprite(t.screen);
+      if (focused) ui::text(s, ">", 3, y + 3, t.accent, t.screen, 1, ML_DATUM);
+      ui::text(s, label, kRowX, y + 3, focused ? t.accent : t.dim, t.screen, 1, ML_DATUM);
+      for (int i = 0; i < 3; i++) {
+        int x = kRowX + i * (kChipW + kChipGap), cy = y + 10;
+        uint16_t bg = t.screen, fg = t.fg, edge = ui::rgb(0x2a5a57);
+        if (i == sel && focused) { bg = t.accent; fg = t.screen; edge = t.accent; }
+        else if (i == sel)       { bg = ui::blend(t.accent, t.screen, 70); fg = t.title; edge = bg; }
+        s.fillRect(x, cy, kChipW, kChipH, bg);
+        s.drawRect(x, cy, kChipW, kChipH, edge);
+        ui::text(s, opts[i], x + kChipW / 2, cy + kChipH / 2, fg, bg, 1, MC_DATUM);
+      }
+    }
+
+    // A number setting: its label, "< NN >" and a bar of (max - min) steps.
+    void menu_value(TFT_eSprite& s, const char* label, int value, int lo, int hi, bool focused) {
+      const ui::Theme& t = ui::theme(ui::Sys::Tetris);
+      int y = 2;
+      s.fillSprite(t.screen);
+      if (focused) ui::text(s, ">", 3, y + 3, t.accent, t.screen, 1, ML_DATUM);
+      ui::text(s, label, kRowX, y + 3, focused ? t.accent : t.dim, t.screen, 1, ML_DATUM);
+      int cy = y + 10 + kChipH / 2;
+      uint16_t arrow = focused ? t.accent : ui::rgb(0x2a5a57);
+      ui::text(s, "<", kRowX, cy, value > lo ? arrow : t.screen, t.screen, 1, ML_DATUM);
+      char n[4];
+      snprintf(n, sizeof(n), "%02d", value);
+      ui::text(s, n, kRowX + 22, cy, focused ? t.title : t.fg, t.screen, 2, MC_DATUM);
+      ui::text(s, ">", kRowX + 38, cy, value < hi ? arrow : t.screen, t.screen, 1, ML_DATUM);
+      // the bar: a 4px step per value above lo, lit up to the value
+      int steps = hi - lo, bx = kRowX + 52;
+      for (int i = 0; i < steps; i++)
+        s.fillRect(bx + i * 6, cy - 4, 4, 8, i < value - lo ? (focused ? t.accent : ui::blend(t.accent, t.screen, 120))
+                                                             : ui::rgb(0x1e3d3b));
+    }
+
     void draw_menu(Context& ctx) {
-      TFT_eSPI& s = ctx.screen;
-      render_menu_label(s, "Mode", dp_.menu_mode_label_x_in_sprite, dp_.menu_mode_label_y_in_sprite, 2, focused_ == MenuFocusedItem::MODE);
-      render_menubox(s, "99999", dp_.menu_mode_l99999_x_in_sprite, dp_.menu_mode_value_y_in_sprite, dp_.menu_mode_value_width, dp_.menu_mode_value_height, 2, focused_ == MenuFocusedItem::MODE, selected_mode_ == GameMode::L99999);
-      render_menubox(s, "150", dp_.menu_mode_l150_x_in_sprite, dp_.menu_mode_value_y_in_sprite, dp_.menu_mode_value_width, dp_.menu_mode_value_height, 2, focused_ == MenuFocusedItem::MODE, selected_mode_ == GameMode::L150);
-      render_menubox(s, "40", dp_.menu_mode_l40_x_in_sprite, dp_.menu_mode_value_y_in_sprite, dp_.menu_mode_value_width, dp_.menu_mode_value_height, 2, focused_ == MenuFocusedItem::MODE, selected_mode_ == GameMode::L40);
+      if (!row_) return;
+      static const char* const modes[3] = {"ENDLESS", "150", "40"};
+      int m = selected_mode_ == GameMode::L99999 ? 0 : selected_mode_ == GameMode::L150 ? 1 : 2;
+      bool f[3] = {focused_ == MenuFocusedItem::MODE, focused_ == MenuFocusedItem::STARTING_LEVEL,
+                   focused_ == MenuFocusedItem::GARBAGE_LINES};
+      int key[3] = {m * 2 + f[0], selected_level_ * 2 + f[1], selected_garbage_ * 2 + f[2]};
+      for (int r = 0; r < 3; r++) {
+        if (key[r] == row_key_[r]) continue;
+        row_key_[r] = key[r];
+        if (r == 0) menu_row(*row_, "MODE (LINES)", modes, m, f[0]);
+        else if (r == 1) menu_value(*row_, "STARTING LEVEL", selected_level_, kLevelMin, kLevelMax, f[1]);
+        else menu_value(*row_, "GARBAGE LINES", selected_garbage_, kGarbageMin, kGarbageMax, f[2]);
+        row_->pushSprite(0, kRowY0 + r * kRowPitch - 2);
+      }
+    }
 
-      render_menu_label(s, "Starting Level", dp_.menu_level_label_x_in_sprite, dp_.menu_level_label_y_in_sprite, 2, focused_ == MenuFocusedItem::STARTING_LEVEL);
-      render_menubox(s, "1", dp_.menu_level_1_x_in_sprite, dp_.menu_level_value_y_in_sprite, dp_.menu_level_value_width, dp_.menu_level_value_height, 2, focused_ == MenuFocusedItem::STARTING_LEVEL, selected_level_ == 1);
-      render_menubox(s, "10", dp_.menu_level_10_x_in_sprite, dp_.menu_level_value_y_in_sprite, dp_.menu_level_value_width, dp_.menu_level_value_height, 2, focused_ == MenuFocusedItem::STARTING_LEVEL, selected_level_ == 10);
-      render_menubox(s, "20", dp_.menu_level_20_x_in_sprite, dp_.menu_level_value_y_in_sprite, dp_.menu_level_value_width, dp_.menu_level_value_height, 2, focused_ == MenuFocusedItem::STARTING_LEVEL, selected_level_ == 20);
-
-      render_menu_label(s, "Garbage Lines", dp_.menu_garbage_label_x_in_sprite, dp_.menu_garbage_label_y_in_sprite, 2, focused_ == MenuFocusedItem::GARBAGE_LINES);
-      render_menubox(s, "0", dp_.menu_garbage_0_x_in_sprite, dp_.menu_garbage_value_y_in_sprite, dp_.menu_garbage_value_width, dp_.menu_garbage_value_height, 2, focused_ == MenuFocusedItem::GARBAGE_LINES, selected_garbage_ == 0);
-      render_menubox(s, "6", dp_.menu_garbage_6_x_in_sprite, dp_.menu_garbage_value_y_in_sprite, dp_.menu_garbage_value_width, dp_.menu_garbage_value_height, 2, focused_ == MenuFocusedItem::GARBAGE_LINES, selected_garbage_ == 6);
-      render_menubox(s, "12", dp_.menu_garbage_12_x_in_sprite, dp_.menu_garbage_value_y_in_sprite, dp_.menu_garbage_value_width, dp_.menu_garbage_value_height, 2, focused_ == MenuFocusedItem::GARBAGE_LINES, selected_garbage_ == 12);
+    // The header's icon and battery, and the well's falling piece.
+    void animate_menu(Context& ctx) {
+      uint32_t ms = millis();
+      header_.tick(ms, ctx.power.status());
+      if (!panel_) return;
+      ui::Anim a = ui::anim_at(ms);
+      if (a.fall == panel_key_) return;
+      panel_key_ = a.fall;
+      panel_->fillSprite(ui::rgb(0x081314));
+      ui::draw_icon(*panel_, ui::Sys::Tetris, 0, 0, 3, 2, a, ui::rgb(0x081314));
+      panel_->pushSprite(kPanelX + (kPanelW - kWell) / 2, kPanelY + kPanelH - kWell - 10);
     }
 
     // Returns non-null to switch away (back to the game-select screen).
@@ -152,6 +262,7 @@ class TetrisScene : public Scene {
         draw_menu(ctx);
         menu_dirty_ = false;
       }
+      animate_menu(ctx);
 
       input::ButtonState btns = ctx.buttons.get();
 
@@ -173,28 +284,23 @@ class TetrisScene : public Scene {
         if (focused_ == MenuFocusedItem::MODE) focused_ = MenuFocusedItem::STARTING_LEVEL;
         else if (focused_ == MenuFocusedItem::STARTING_LEVEL) focused_ = MenuFocusedItem::GARBAGE_LINES;
 
-      } else if (btns.LEFT && !prev_.LEFT) {
-        if (focused_ == MenuFocusedItem::MODE) {
-          if (selected_mode_ == GameMode::L150) selected_mode_ = GameMode::L99999;
-          else if (selected_mode_ == GameMode::L40) selected_mode_ = GameMode::L150;
-        } else if (focused_ == MenuFocusedItem::STARTING_LEVEL) {
-          if (selected_level_ == 10) selected_level_ = 1;
-          else if (selected_level_ == 20) selected_level_ = 10;
-        } else if (focused_ == MenuFocusedItem::GARBAGE_LINES) {
-          if (selected_garbage_ == 6) selected_garbage_ = 0;
-          else if (selected_garbage_ == 12) selected_garbage_ = 6;
-        }
-
-      } else if (btns.RIGHT && !prev_.RIGHT) {
-        if (focused_ == MenuFocusedItem::MODE) {
-          if (selected_mode_ == GameMode::L99999) selected_mode_ = GameMode::L150;
-          else if (selected_mode_ == GameMode::L150) selected_mode_ = GameMode::L40;
-        } else if (focused_ == MenuFocusedItem::STARTING_LEVEL) {
-          if (selected_level_ == 1) selected_level_ = 10;
-          else if (selected_level_ == 10) selected_level_ = 20;
-        } else if (focused_ == MenuFocusedItem::GARBAGE_LINES) {
-          if (selected_garbage_ == 0) selected_garbage_ = 6;
-          else if (selected_garbage_ == 6) selected_garbage_ = 12;
+      } else {
+        // LEFT/RIGHT change the focused setting; held, they repeat
+        uint32_t now = millis();
+        int d = 0;
+        if (key_left_.step(btns.LEFT, now) != ui::KeyRepeat::None) d = -1;
+        if (key_right_.step(btns.RIGHT, now) != ui::KeyRepeat::None) d = +1;
+        if (d != 0) {
+          if (focused_ == MenuFocusedItem::MODE) {
+            static const GameMode order[3] = {GameMode::L99999, GameMode::L150, GameMode::L40};
+            int m = selected_mode_ == GameMode::L99999 ? 0 : selected_mode_ == GameMode::L150 ? 1 : 2;
+            m += d;
+            if (m >= 0 && m < 3) selected_mode_ = order[m];
+          } else if (focused_ == MenuFocusedItem::STARTING_LEVEL) {
+            selected_level_ = constrain(selected_level_ + d, kLevelMin, kLevelMax);
+          } else {
+            selected_garbage_ = constrain(selected_garbage_ + d, kGarbageMin, kGarbageMax);
+          }
         }
       }
       prev_ = btns;
@@ -207,7 +313,7 @@ class TetrisScene : public Scene {
     }
 
     void enter_countdown(Context& ctx) {
-      ctx.screen.fillScreen(TFT_BLACK);
+      game_viewport(ctx.screen);
       countdown_started_ = millis();
       countdown_step_drawn_ = -1;
       state_ = State::COUNTDOWN;
@@ -339,44 +445,6 @@ class TetrisScene : public Scene {
       s.deleteSprite();
     }
 
-    void render_menubox(TFT_eSPI& sprite, std::string str, int x, int y, int width, int height, uint8_t font, boolean focused, boolean selected) {
-      uint16_t grid_color = TFT_DARKGREY;
-      uint16_t bg_color = TFT_BLACK;
-      uint16_t char_color = TFT_DARKGREY;
-
-      if (focused && selected) {
-        grid_color = TFT_WHITE; bg_color = TFT_ORANGE; char_color = TFT_BLACK;
-      } else if (focused) {
-        grid_color = TFT_WHITE; bg_color = TFT_BLACK; char_color = TFT_WHITE;
-      } else if (selected) {
-        grid_color = TFT_DARKGREY; bg_color = TFT_DARKGREY; char_color = TFT_WHITE;
-      }
-
-      sprite.drawRect(x, y, width, height, grid_color);
-      sprite.fillRect(x + 1, y + 1, width - 2, height - 2, bg_color);
-      sprite.setTextColor(char_color, bg_color);
-      sprite.setTextDatum(MC_DATUM);
-      sprite.drawString(str.c_str(), x + (width / 2), y + (height / 2), font);
-    }
-
-    void render_menu_label(TFT_eSPI& sprite, std::string str, int x, int y, uint8_t font, boolean focused) {
-      uint16_t char_color = focused ? TFT_ORANGE : TFT_DARKGREY;
-      sprite.setTextColor(char_color, TFT_BLACK);
-      sprite.setTextDatum(TL_DATUM);
-      sprite.drawString(str.c_str(), x, y, font);
-    }
-
-    void render_menu_title(TFT_eSPI& sprite, int x, int y, uint8_t font) {
-      sprite.setTextColor(TFT_CYAN, TFT_BLACK);
-      sprite.setTextDatum(TC_DATUM);
-      sprite.drawString("YomoTetris", x, y, font);
-    }
-
-    void render_menu_msg(TFT_eSPI& sprite, int x, int y, uint8_t font) {
-      sprite.setTextColor(TFT_GREEN, TFT_BLACK);
-      sprite.setTextDatum(TC_DATUM);
-      sprite.drawString("A: play   B: back", x, y, font);
-    }
 };
 
 } // namespace tetris

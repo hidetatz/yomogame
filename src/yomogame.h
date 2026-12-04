@@ -15,6 +15,7 @@
 
 #include "board.h"
 #include "battery_badge.h"
+#include "menu_ui.h"
 #include "power.h"
 #include "scene.h"
 #include "tetris/tetris.h"
@@ -24,92 +25,162 @@
 
 namespace yomogame {
 
-// Battery percentage readout shown in the corner of the game-select screen
-// (the games show the same, stacked: battery_badge.h). The value comes from
-// Context::power, which the shell polls; this only redraws when it changes
-// (or the menu just redrew).
-class BatteryIndicator {
-  public:
-    void tick(TFT_eSPI& s, const power::Status& st, bool force = false) {
-      if (badge_.update(s, st, force)) badge_.sprite()->pushSprite(SCREEN_W - badge_.width() - 4, 4);
-    }
-
-  private:
-    BatteryBadge badge_{BatteryBadge::Layout::Row};
-};
-
+// The game-select screen: a carousel of the systems (LEFT/RIGHT, or
+// UP/DOWN), the selected one's icon animated, A to open it. The cards are
+// drawn into a sprite of the band they move in, so a slide repaints only
+// that band; idling repaints only the icon.
 class SelectScene : public Scene {
   public:
     void enter(Context& ctx) override {
       dirty_ = true;
       prev_ = ctx.buttons.get();
+      selected_ = last_selected_;   // back from a system: on it again
+      ui::MenuSound::get().attach(ctx.audio);
+      ::Sound::preload();            // Tetris's sound effects, in the background
+      band_ = new TFT_eSprite(&ctx.screen);
+      if (!band_->createSprite(SCREEN_W, kBandH)) { delete band_; band_ = nullptr; }
+      icon_ = new TFT_eSprite(&ctx.screen);
+      if (!icon_->createSprite(kIcon, kIcon + kBob)) { delete icon_; icon_ = nullptr; }
+      battery_.set_background(ui::kNavy);
     }
 
-    Scene* tick(Context& ctx) override {
-      bool just_redrew = dirty_;
-      if (dirty_) { draw(ctx); dirty_ = false; }
-      battery_.tick(ctx.screen, ctx.power.status(), just_redrew);
+    void exit(Context&) override {
+      if (band_) { band_->deleteSprite(); delete band_; band_ = nullptr; }
+      if (icon_) { icon_->deleteSprite(); delete icon_; icon_ = nullptr; }
+    }
 
-      int prev_selected = selected_;
+    uint16_t overlay_bg() override { return ui::kNavy; }
+
+    Scene* tick(Context& ctx) override {
+      TFT_eSPI& s = ctx.screen;
+      if (dirty_) { draw(s); dirty_ = false; battery_.invalidate(); }
+      if (battery_.update(s, ctx.power.status())) battery_.sprite()->pushSprite(SCREEN_W - battery_.width() - 6, 3);
 
       input::ButtonState b = ctx.buttons.get();
       Scene* next = this;
       if (b.A && !prev_.A) {
-        if      (selected_ == 0) next = new tetris::TetrisScene();
-        else if (selected_ == 1) next = new nes::NesScene();
-        else if (selected_ == 2) next = new gb::GbScene();
-        else                     next = new snes::SnesScene();
+        last_selected_ = selected_;
+        ui::Sys sys = (ui::Sys)selected_;
+        if      (sys == ui::Sys::Tetris) next = new tetris::TetrisScene();
+        else if (sys == ui::Sys::Nes)    next = new nes::NesScene();
+        else if (sys == ui::Sys::Gb)     next = new gb::GbScene();
+        else                             next = new snes::SnesScene();
       }
-      if (b.DOWN && !prev_.DOWN && selected_ < kCount - 1) selected_++;
-      if (b.UP   && !prev_.UP   && selected_ > 0)          selected_--;
-      // Repaint only the two items that changed: a full redraw starts with
-      // fillScreen, which shows as a black flash on every cursor move.
-      if (selected_ != prev_selected) {
-        draw_item(ctx.screen, prev_selected);
-        draw_item(ctx.screen, selected_);
-      }
+      int to = selected_;
+      if (((b.RIGHT && !prev_.RIGHT) || (b.DOWN && !prev_.DOWN)) && selected_ < ui::kSysCount - 1) to++;
+      if (((b.LEFT && !prev_.LEFT) || (b.UP && !prev_.UP)) && selected_ > 0) to--;
       prev_ = b;
+      if (to != selected_) { ui::MenuSound::get().cursor(); slide(s, to); }
+      else animate(s);
       return next;
     }
 
   private:
-    BatteryIndicator battery_;
-    static constexpr int kCount = 4;
-    static constexpr const char* kNames[kCount] = {"TETRIS", "NES", "GB", "SNES"};
+    static constexpr int kTopH = 22;            // "YOMOGAME" and the battery
+    static constexpr int kBandY = 22, kBandH = 176;
+    static constexpr int kCardW = 150, kCardH = 160, kPitch = 150;
+    static constexpr int kIcon = 96, kBob = 3;  // icon size; how far it bobs up
+    static constexpr int kSlideSteps = 5;
 
+    BatteryBadge battery_{BatteryBadge::Layout::Row};
+    TFT_eSprite* band_{nullptr};
+    TFT_eSprite* icon_{nullptr};
     input::ButtonState prev_{};
     int selected_{0};
+    // The system last opened: a new SelectScene (made on the way back from
+    // a system's ROM list) starts on it.
+    static inline int last_selected_ = 0;
     bool dirty_{true};
+    int anim_key_{-1};
 
-    // No TFT_eSPI built-in brown is light enough for text on black, so
-    // these are hand-picked rather than named constants.
-    static uint16_t light_brown(TFT_eSPI& s) { return s.color565(200, 140, 90); }
-    static uint16_t dark_brown(TFT_eSPI& s)  { return s.color565(90, 50, 20); }
-
-    void draw(Context& ctx) {
-      TFT_eSPI& s = ctx.screen;
-      s.fillScreen(TFT_BLACK);
-      s.setTextDatum(MC_DATUM);
-      s.setTextColor(light_brown(s), TFT_BLACK);
-      s.drawString("SELECT GAME", SCREEN_W / 2, 30, 2);
-
-      for (int i = 0; i < kCount; i++) draw_item(s, i);
-
-      s.setTextDatum(MC_DATUM);
-      s.setTextColor(light_brown(s), TFT_BLACK);
-      s.drawString("UP/DOWN + A", SCREEN_W / 2, 226, 1);   // clear of the last item (ends at 208)
+    // The navy ground with its dot grid (aligned to the screen) over a
+    // rectangle of g, which sits at screen y oy.
+    static void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
+      g.fillRect(x, y, w, h, ui::kNavy);
+      for (int yy = y + ((8 - (y + oy) % 8) % 8); yy < y + h; yy += 8)
+        for (int xx = x + ((8 - x % 8) % 8); xx < x + w; xx += 8) g.drawPixel(xx, yy, ui::kNavyDot);
     }
 
-    void draw_item(TFT_eSPI& s, int i) {
-      const int w = 150, h = 32, x = (SCREEN_W - w) / 2;
-      int y = 56 + i * 40;
-      bool sel = i == selected_;
-      uint16_t bg = sel ? dark_brown(s) : TFT_BLACK;
-      s.drawRect(x, y, w, h, TFT_WHITE);
-      s.fillRect(x + 1, y + 1, w - 2, h - 2, bg);
-      s.setTextDatum(MC_DATUM);
-      s.setTextColor(TFT_WHITE, bg);
-      s.drawString(kNames[i], SCREEN_W / 2, y + h / 2, 2);
+    void draw(TFT_eSPI& s) {
+      ground(s, 0, 0, SCREEN_W, SCREEN_H, 0);
+      ui::text(s, "YOMOGAME", 6, 7, ui::kNavyText, ui::kNavy);
+      draw_band(s, selected_ * 256);
+      draw_chrome(s);
+      anim_key_ = -1;
+      animate(s);
+    }
+
+    // The page dots and the key hints, in the selected system's color.
+    void draw_chrome(TFT_eSPI& s) {
+      const ui::Theme& t = ui::theme((ui::Sys)selected_);
+      int x0 = (SCREEN_W - (ui::kSysCount * 6 + (ui::kSysCount - 1) * 6)) / 2;
+      for (int i = 0; i < ui::kSysCount; i++)
+        s.fillRect(x0 + i * 12, 204, 6, 6, i == selected_ ? t.accent : ui::rgb(0x2a3040));
+      // "< > SELECT   A OPEN"
+      const char* sel = "< > SELECT";
+      int w = s.textWidth(sel, 1) + 18 + s.textWidth("A OPEN", 1);
+      int x = (SCREEN_W - w) / 2;
+      s.fillRect(0, 225, SCREEN_W, 14, ui::kNavy);
+      ui::text(s, sel, x, 231, ui::kNavyText, ui::kNavy, 1, ML_DATUM);
+      x += s.textWidth(sel, 1) + 18;
+      ui::text(s, "A", x, 231, t.accent, ui::kNavy, 1, ML_DATUM);
+      ui::text(s, " OPEN", x + s.textWidth("A", 1), 231, ui::kNavyText, ui::kNavy, 1, ML_DATUM);
+    }
+
+    // The cards, the carousel at pos (256 = one system to the right).
+    void draw_band(TFT_eSPI& s, int pos) {
+      if (!band_) return;
+      TFT_eSprite& g = *band_;
+      ground(g, 0, 0, SCREEN_W, kBandH, kBandY);
+      ui::Anim still = ui::anim_at(0);
+      for (int i = 0; i < ui::kSysCount; i++) {
+        int d = i * 256 - pos;                      // /256 cards from the center
+        int ad = d < 0 ? -d : d;
+        if (ad > 2 * 256) continue;
+        int near = ad > 256 ? 256 : ad;             // 0 centered .. 256 a card away
+        int scale = 256 - near * 72 / 256;          // 1 .. 0.72
+        int fade = 256 - near * 154 / 256;          // 1 .. 0.4
+        int w = kCardW * scale / 256, h = kCardH * scale / 256;
+        int cx = SCREEN_W / 2 + d * kPitch / 256;
+        int x = cx - w / 2, y = (kBandH - h) / 2;
+        const ui::Theme& t = ui::theme((ui::Sys)i);
+        uint16_t bg = ui::blend(t.card_bg, ui::kNavy, fade);
+        g.fillRoundRect(x, y, w, h, 8, bg);
+        uint16_t edge = ui::blend(t.accent, ui::kNavy, fade);
+        g.drawRoundRect(x, y, w, h, 8, edge);
+        g.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 7, edge);
+        int isz = kIcon * scale / 256;
+        int iy = y + (h - (isz + 10 * scale / 256 + 16 * scale / 256)) / 2;
+        if (near != 0)   // the centered card's icon is the animated sprite
+          ui::draw_icon(g, (ui::Sys)i, cx - isz / 2, iy, isz, 48, still, bg, fade);
+        int size = scale > 230 ? 2 : 1;
+        ui::text(g, t.name, cx, iy + isz + 10 * scale / 256 + (size == 2 ? 8 : 6),
+                 ui::blend(t.label, ui::kNavy, fade), bg, size, MC_DATUM);
+      }
+      g.pushSprite(0, kBandY);
+    }
+
+    // The centered card's icon, when its animation moves on.
+    void animate(TFT_eSPI& s) {
+      if (!icon_) return;
+      ui::Anim a = ui::anim_at(millis());
+      if (a.key() == anim_key_) return;
+      anim_key_ = a.key();
+      const ui::Theme& t = ui::theme((ui::Sys)selected_);
+      icon_->fillSprite(t.card_bg);
+      ui::draw_icon(*icon_, (ui::Sys)selected_, 0, a.bob ? 0 : kBob, 2, 1, a, t.card_bg);
+      int iy = kBandY + (kBandH - kCardH) / 2 + (kCardH - (kIcon + 10 + 16)) / 2;
+      icon_->pushSprite(SCREEN_W / 2 - kIcon / 2, iy - kBob);
+    }
+
+    // Slides the carousel to system to.
+    void slide(TFT_eSPI& s, int to) {
+      int from = selected_ * 256, dest = to * 256;
+      selected_ = to;
+      for (int k = 1; k <= kSlideSteps; k++) draw_band(s, from + (dest - from) * k / kSlideSteps);
+      draw_chrome(s);
+      anim_key_ = -1;
+      animate(s);
     }
 };
 
@@ -221,8 +292,13 @@ class MainLoop {
       unsigned long last_poll = millis();
       for (;;) {
         Scene* next = cur->tick(ctx_);
-        if (!cur->owns_overlay()) overlay_.tick(ctx_.screen, TFT_BLACK);
-        if (cur->shell_draws_battery()) draw_game_battery();
+        if (!cur->owns_overlay()) overlay_.tick(ctx_.screen, cur->overlay_bg());
+        // (re)drawn when a scene starts wanting it (a game after its setup
+        // screen, which may have painted over the spot)
+        bool want_battery = cur->shell_draws_battery();
+        if (want_battery && !shell_battery_) game_battery_.invalidate();
+        shell_battery_ = want_battery;
+        if (want_battery) draw_game_battery();
 
         if (millis() - last_poll >= kPowerPollMs) {
           last_poll = millis();
@@ -249,6 +325,7 @@ class MainLoop {
 
     power::Power power_;
     BatteryBadge game_battery_{BatteryBadge::Layout::Stacked};
+    bool shell_battery_{false};   // drawn for the current scene last tick
 
     // The games' battery badge, for scenes that draw the panel from this
     // task (Tetris), outside the viewport they may have set.

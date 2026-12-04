@@ -18,6 +18,7 @@
 #include <volume_overlay.h>
 
 #include "../scene.h"
+#include "../menu_ui.h"
 #include "../frame_pusher.h"
 #include "hw_config.h"
 #include "nes_bridge.h"
@@ -59,6 +60,8 @@ class NesScene : public Scene {
         state_ = State::DEAD;
         return;
       }
+      ui::MenuSound::get().attach(ctx.audio);   // the cursor sound while the list shows
+      list_.begin(ctx.screen, ui::Sys::Nes, roms_[0], sizeof(roms_[0]), rom_count_, nullptr);
 
       selected_ = 0;
       dirty_ = true;
@@ -85,6 +88,7 @@ class NesScene : public Scene {
     }
 
     bool owns_overlay() override { return state_ == State::RUN; }
+    uint16_t overlay_bg() override { return state_ == State::RUN ? TFT_BLACK : list_.background(); }
 
     // --- bridge entry points (called from osd.cpp on the emulator task) ---
 
@@ -124,6 +128,9 @@ class NesScene : public Scene {
     volui::VolumeOverlay* overlay_{nullptr};
 
     char roms_[kMaxRoms][kNameMax];
+    bool saves_[kMaxRoms]{};    // the ROM has a save on SD
+    ui::RomList list_;
+    ui::KeyRepeat key_up_, key_down_;
     int rom_count_{0};
     int selected_{0};
     bool dirty_{true};
@@ -144,34 +151,14 @@ class NesScene : public Scene {
     }
 
     void scan_roms() {
-      rom_count_ = 0;
-      File root = SD.open("/nes");
-      if (!root) return;
-      for (File f = root.openNextFile(); f && rom_count_ < kMaxRoms; f = root.openNextFile()) {
-        if (!f.isDirectory()) {
-          String n = f.name();
-          if (n.endsWith(".nes") || n.endsWith(".NES")) {
-            strncpy(roms_[rom_count_], f.name(), sizeof(roms_[0]) - 1);
-            roms_[rom_count_][sizeof(roms_[0]) - 1] = '\0';
-            rom_count_++;
-          }
-        }
-        f.close();
-      }
-      root.close();
-
-      if (rom_count_ > 1) {
-        qsort(roms_, rom_count_, sizeof(roms_[0]), [](const void* a, const void* b) {
-          return strcasecmp((const char*)a, (const char*)b);
-        });
-      }
+      rom_count_ = ui::scan_roms("/nes", {".nes"}, roms_[0], sizeof(roms_[0]), kMaxRoms);
     }
 
     /* ---- PICK ---- */
 
     // Returns non-null to switch away (back to the game-select screen).
     Scene* tick_pick(Context& ctx) {
-      if (dirty_) { draw_pick(ctx); dirty_ = false; }
+      if (dirty_) { list_.draw(selected_, ctx.power.status()); dirty_ = false; }
 
       input::ButtonState b = ctx.buttons.get();
       if (b.A && !prev_.A) {
@@ -185,70 +172,14 @@ class NesScene : public Scene {
         return nullptr;
       }
       if (b.B && !prev_.B) { return make_select_scene(); }
-      int prev_selected = selected_, prev_top = list_top();
-      if (b.DOWN && !prev_.DOWN && selected_ < rom_count_ - 1) selected_++;
-      if (b.UP   && !prev_.UP   && selected_ > 0)              selected_--;
-      // Cursor moves repaint only what changed: a full redraw starts with
-      // fillScreen, which shows as a black flash on every move.
-      if (selected_ != prev_selected) {
-        if (list_top() != prev_top) {
-          draw_rows(ctx.screen);
-        } else {
-          draw_row(ctx.screen, prev_selected);
-          draw_row(ctx.screen, selected_);
-        }
-      }
+      // pressed: wraps around the ends; held: repeats, stopping at them
+      int moved_from = selected_;
+      selected_ = ui::list_move(selected_, rom_count_, key_up_, key_down_, b.UP, b.DOWN);
+      if (selected_ != moved_from) ui::MenuSound::get().cursor();
+      list_.select(selected_);
+      list_.tick(millis(), ctx.power.status());
       prev_ = b;
       return nullptr;
-    }
-
-    void draw_pick(Context& ctx) {
-      TFT_eSPI& s = ctx.screen;
-      s.fillScreen(TFT_BLACK);
-      s.setTextDatum(TC_DATUM);
-      s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("SELECT ROM", SCREEN_W / 2, 10, 2);
-
-      draw_rows(s);
-      s.setTextDatum(TC_DATUM);
-      s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("A: play   B: back", SCREEN_W / 2, 210, 2);
-    }
-
-    static constexpr int kRows = 6;
-
-    // First ROM in the visible window; the list scrolls once the cursor
-    // passes the last row.
-    int list_top() const { return selected_ < kRows ? 0 : selected_ - (kRows - 1); }
-
-    // The visible window of ROM names. Each row's bar overwrites the old
-    // row, so this is safe to call without clearing the screen first.
-    void draw_rows(TFT_eSPI& s) {
-      for (int i = 0; i < kRows && list_top() + i < rom_count_; i++) draw_row(s, list_top() + i);
-    }
-
-    // Copies name into out, cut short with "..." if it is wider than max_w
-    // pixels in font 1.
-    static void fit_name(TFT_eSPI& s, const char* name, int max_w, char* out, size_t out_size) {
-      strncpy(out, name, out_size - 1);
-      out[out_size - 1] = '\0';
-      if (s.textWidth(out, 1) <= max_w) return;
-      int dots = s.textWidth("...", 1);
-      for (size_t len = strlen(out); len > 0 && s.textWidth(out, 1) + dots > max_w; ) out[--len] = '\0';
-      strncat(out, "...", out_size - strlen(out) - 1);
-    }
-
-    // One ROM name, at its row in the current window.
-    void draw_row(TFT_eSPI& s, int idx) {
-      const int bar_h = 18;
-      int y = 45 + (idx - list_top()) * 28;   // vertical center of this row
-      bool sel = idx == selected_;
-      s.setTextDatum(ML_DATUM);   // middle-left: vertically centers the text in its bar
-      s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_MAROON : TFT_BLACK);
-      s.setTextColor(TFT_WHITE, sel ? TFT_MAROON : TFT_BLACK);
-      char shown[kNameMax];
-      fit_name(s, roms_[idx], SCREEN_W - 24, shown, sizeof(shown));
-      s.drawString(shown, 12, y, 1);
     }
 
     /* ---- RUN ---- */
@@ -278,13 +209,7 @@ class NesScene : public Scene {
     /* ---- ERROR ---- */
 
     void show_error(Context& ctx, const char* msg) {
-      TFT_eSPI& s = ctx.screen;
-      s.fillScreen(TFT_BLACK);
-      s.setTextDatum(MC_DATUM);
-      s.setTextColor(TFT_RED, TFT_BLACK);
-      s.drawString(msg, SCREEN_W / 2, SCREEN_H / 2 - 10, 2);
-      s.setTextColor(TFT_GOLD, TFT_BLACK);
-      s.drawString("B: back", SCREEN_W / 2, 210, 2);
+      ui::message_screen(ctx.screen, ui::Sys::Nes, msg);
       state_ = State::ERROR;
     }
 

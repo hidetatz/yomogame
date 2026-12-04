@@ -23,6 +23,8 @@
 
 #include "../scene.h"
 #include "../battery_badge.h"
+#include "../menu_ui.h"
+#include "../tetris/tetris_sound.h"
 #include "../nes/hw_config.h"
 #include "snescore.h"
 
@@ -59,9 +61,10 @@ extern "C" void snes_log(const char* line) { snes_write(line, strlen(line)); }
 // the rest (VRAM, tile cache, ROM, output frames). Whatever doesn't fit in
 // internal RAM falls back to PSRAM (slower, still correct). Nothing is
 // freed: the SNES scene runs until reset.
-// kSnesReserve of internal RAM is always left over: the scene's task stacks,
-// SD writes (.srm saves) and the drivers need it after the core is up.
-static constexpr size_t kSnesReserve = 19 * 1024;
+// kSnesReserve of internal RAM is always left over: SD writes (.srm saves)
+// and the drivers need it after the core is up (the scene's task stacks are
+// taken before the core: SnesScene::task_mem_alloc).
+static constexpr size_t kSnesReserve = 6 * 1024;
 
 extern "C" void* snes_alloc_fast(size_t n) {
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= n + kSnesReserve) {
@@ -128,6 +131,8 @@ class SnesScene : public Scene {
         state_ = State::DEAD;
         return;
       }
+      ui::MenuSound::get().attach(ctx.audio);   // the cursor sound while the list shows
+      list_.begin(ctx.screen, ui::Sys::Snes, roms_[0], sizeof(roms_[0]), rom_count_, saves_);
       selected_ = 0;
       dirty_ = true;
       prev_ = ctx.buttons.get();
@@ -157,6 +162,7 @@ class SnesScene : public Scene {
     }
 
     bool owns_overlay() override { return state_ == State::RUN; }
+    uint16_t overlay_bg() override { return state_ == State::RUN ? TFT_BLACK : list_.background(); }
 
   private:
     enum class State { PICK, ERROR, RUN, DEAD };
@@ -165,7 +171,6 @@ class SnesScene : public Scene {
     static constexpr int kOffX = (SCREEN_W - kW) / 2;    // 32 on V2
     static constexpr int kMaxRoms = 24;
     static constexpr int kNameMax = 256;                 // FAT long names fit whole
-    static constexpr int kRows = 6;
     static constexpr int kLcdRows = 8;                   // LCD DMA chunk: 8 lines (4KB)
     static constexpr int kOutRate = 22050;               // audio engine rate (mono)
     static constexpr uint32_t kFrameUs = 16639;          // NTSC: 60.099 frames/s
@@ -179,6 +184,9 @@ class SnesScene : public Scene {
     power::Power* power_{nullptr};
 
     char roms_[kMaxRoms][kNameMax];
+    bool saves_[kMaxRoms]{};    // the ROM has a save on SD
+    ui::RomList list_;
+    ui::KeyRepeat key_up_, key_down_;
     int rom_count_{0};
     int selected_{0};
     bool dirty_{true};
@@ -209,31 +217,11 @@ class SnesScene : public Scene {
     /* ---- ROM list ---- */
 
     void scan_roms() {
-      rom_count_ = 0;
-      File root = SD.open("/snes");
-      if (!root) return;
-      for (File f = root.openNextFile(); f && rom_count_ < kMaxRoms; f = root.openNextFile()) {
-        if (!f.isDirectory()) {
-          const char* n = f.name();
-          size_t len = strlen(n);
-          if (len > 4 && (strcasecmp(n + len - 4, ".sfc") == 0 || strcasecmp(n + len - 4, ".smc") == 0)) {
-            strncpy(roms_[rom_count_], n, kNameMax - 1);
-            roms_[rom_count_][kNameMax - 1] = '\0';
-            rom_count_++;
-          }
-        }
-        f.close();
-      }
-      root.close();
-      if (rom_count_ > 1) {
-        qsort(roms_, rom_count_, sizeof(roms_[0]), [](const void* a, const void* b) {
-          return strcasecmp((const char*)a, (const char*)b);
-        });
-      }
+      rom_count_ = ui::scan_roms("/snes", {".sfc", ".smc"}, roms_[0], sizeof(roms_[0]), kMaxRoms, saves_, ".srm");
     }
 
     Scene* tick_pick(Context& ctx) {
-      if (dirty_) { draw_pick(ctx.screen); dirty_ = false; }
+      if (dirty_) { list_.draw(selected_, ctx.power.status()); dirty_ = false; }
       input::ButtonState b = ctx.buttons.get();
       if (b.A && !prev_.A) {
         prev_ = b;
@@ -241,93 +229,21 @@ class SnesScene : public Scene {
         return nullptr;
       }
       if (b.B && !prev_.B) return make_select_scene();
-      int prev_selected = selected_, prev_top = list_top();
-      if (b.DOWN && !prev_.DOWN && selected_ < rom_count_ - 1) selected_++;
-      if (b.UP   && !prev_.UP   && selected_ > 0)              selected_--;
-      if (selected_ != prev_selected) {
-        if (list_top() != prev_top) {
-          draw_rows(ctx.screen);
-        } else {
-          draw_row(ctx.screen, prev_selected);
-          draw_row(ctx.screen, selected_);
-        }
-      }
+      // pressed: wraps around the ends; held: repeats, stopping at them
+      int moved_from = selected_;
+      selected_ = ui::list_move(selected_, rom_count_, key_up_, key_down_, b.UP, b.DOWN);
+      if (selected_ != moved_from) ui::MenuSound::get().cursor();
+      list_.select(selected_);
+      list_.tick(millis(), ctx.power.status());
       prev_ = b;
       return nullptr;
     }
 
-    // The console's colours: grey and black, and the four face buttons'
-    // red, yellow, green and blue.
+    // The SNES theme's grey (src/menu_ui.h has the rest).
     static uint16_t grey(TFT_eSPI& s)      { return s.color565(170, 170, 178); }
-    static uint16_t red(TFT_eSPI& s)       { return s.color565(220, 40, 40); }
-    static uint16_t yellow(TFT_eSPI& s)    { return s.color565(240, 200, 30); }
-    static uint16_t green(TFT_eSPI& s)     { return s.color565(40, 170, 70); }
-    static uint16_t blue(TFT_eSPI& s)      { return s.color565(50, 90, 210); }
-
-    void draw_pick(TFT_eSPI& s) {
-      s.fillScreen(TFT_BLACK);
-      s.setTextDatum(TC_DATUM);
-      s.setTextColor(grey(s), TFT_BLACK);
-      s.drawString("SELECT ROM", SCREEN_W / 2, 8, 2);
-      // the four face buttons under the title
-      const uint16_t dots[4] = {red(s), yellow(s), green(s), blue(s)};
-      for (int i = 0; i < 4; i++) s.fillCircle(SCREEN_W / 2 - 18 + i * 12, 29, 3, dots[i]);
-      draw_rows(s);
-      draw_keys(s, true);
-    }
-
-    // "A: play   B: back" (or just the back key) at the bottom, the keys in
-    // the face buttons' colours.
-    void draw_keys(TFT_eSPI& s, bool play) {
-      const int y = 212;
-      s.fillRect(0, y - 9, SCREEN_W, 18, TFT_BLACK);
-      const char* parts[4] = {"A", ": play   ", "B", ": back"};
-      int first = play ? 0 : 2;
-      int w = 0;
-      for (int i = first; i < 4; i++) w += s.textWidth(parts[i], 2);
-      int x = (SCREEN_W - w) / 2;
-      s.setTextDatum(ML_DATUM);
-      for (int i = first; i < 4; i++) {
-        uint16_t c = i == 0 ? red(s) : i == 2 ? yellow(s) : grey(s);
-        s.setTextColor(c, TFT_BLACK);
-        s.drawString(parts[i], x, y, 2);
-        x += s.textWidth(parts[i], 2);
-      }
-    }
-
-    int list_top() const { return selected_ < kRows ? 0 : selected_ - (kRows - 1); }
-
-    void draw_rows(TFT_eSPI& s) {
-      for (int i = 0; i < kRows && list_top() + i < rom_count_; i++) draw_row(s, list_top() + i);
-    }
-
-    static void fit_name(TFT_eSPI& s, const char* name, int max_w, char* out, size_t out_size) {
-      strncpy(out, name, out_size - 1);
-      out[out_size - 1] = '\0';
-      if (s.textWidth(out, 1) <= max_w) return;
-      int dots = s.textWidth("...", 1);
-      for (size_t len = strlen(out); len > 0 && s.textWidth(out, 1) + dots > max_w; ) out[--len] = '\0';
-      strncat(out, "...", out_size - strlen(out) - 1);
-    }
-
-    void draw_row(TFT_eSPI& s, int idx) {
-      const int bar_h = 18;
-      int y = 45 + (idx - list_top()) * 28;
-      bool sel = idx == selected_;
-      s.setTextDatum(ML_DATUM);
-      s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? grey(s) : TFT_BLACK);
-      s.setTextColor(sel ? TFT_BLACK : grey(s), sel ? grey(s) : TFT_BLACK);
-      char shown[kNameMax];
-      fit_name(s, roms_[idx], SCREEN_W - 24, shown, sizeof(shown));
-      s.drawString(shown, 12, y, 1);
-    }
 
     void show_error(TFT_eSPI& s, const char* msg) {
-      s.fillScreen(TFT_BLACK);
-      s.setTextDatum(MC_DATUM);
-      s.setTextColor(red(s), TFT_BLACK);
-      s.drawString(msg, SCREEN_W / 2, SCREEN_H / 2 - 10, 2);
-      draw_keys(s, false);
+      ui::message_screen(s, ui::Sys::Snes, msg);
       state_ = State::ERROR;
     }
 
@@ -386,9 +302,15 @@ class SnesScene : public Scene {
       }
       f.close();
 
+      ::Sound::wait_loaded();   // Tetris's sound preload reads LittleFS: let it finish first
       LittleFS.end();   // mounted for the boot chime; this scene never returns
       // The LCD's DMA buffers first: the core takes all the internal RAM it can.
       if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
+      // The tasks' stacks too, before the core takes what is left: made
+      // after it, a stack could find no block big enough in fragmented
+      // internal RAM (after Tetris had been opened, the save task's didn't;
+      // the error screen then drew over the running display task's SPI).
+      if (!task_mem_alloc()) { show_error(s, "OUT OF MEMORY"); return; }
       log_heap("before core");
       check_heap("before init");
       snescore_set_audio_rate(kOutRate);
@@ -413,15 +335,32 @@ class SnesScene : public Scene {
       // task (which only refills its DMA buffers between waits: below the
       // helper, the LCD fell to ~20fps) and audio.
       void* helper = snescore_async_enable();
-      bool ok =
-        // stacks measured (stack headroom in the dev build's log) plus margin;
-        // the save task writes .srm saves to SD
-        xTaskCreatePinnedToCore([](void* h) { snescore_async_worker(h); }, "snesgfx", 3072, helper, 4, &gfx_task_, 0) == pdPASS &&
-        xTaskCreatePinnedToCore(&SnesScene::disp_trampoline, "snesdisp", 2560, this, 5, &disp_task_, 0) == pdPASS &&
-        xTaskCreatePinnedToCore(&SnesScene::emu_trampoline, "snes", 3584, this, 2, &emu_task_, 1) == pdPASS &&
-        xTaskCreatePinnedToCore(&SnesScene::save_trampoline, "snessave", 4096, this, 1, &save_task_, 0) == pdPASS;
+      gfx_task_ = xTaskCreateStaticPinnedToCore([](void* h) { snescore_async_worker(h); }, "snesgfx", kStack[0], helper, 4,
+                                                task_mem_[0].stack, task_mem_[0].tcb, 0);
+      disp_task_ = xTaskCreateStaticPinnedToCore(&SnesScene::disp_trampoline, "snesdisp", kStack[1], this, 5,
+                                                 task_mem_[1].stack, task_mem_[1].tcb, 0);
+      emu_task_ = xTaskCreateStaticPinnedToCore(&SnesScene::emu_trampoline, "snes", kStack[2], this, 2,
+                                                task_mem_[2].stack, task_mem_[2].tcb, 1);
+      save_task_ = xTaskCreateStaticPinnedToCore(&SnesScene::save_trampoline, "snessave", kStack[3], this, 1,
+                                                 task_mem_[3].stack, task_mem_[3].tcb, 0);
       log_heap("running");
-      if (!ok) { snes_logf("[snes] task creation failed\n"); show_error(s, "OUT OF MEMORY"); return; }
+    }
+
+    // The scene's tasks, made from memory taken up front (task_mem_alloc):
+    // the render helper, display, emulation and save tasks. Stack sizes
+    // (bytes) are the dev build's measured use plus margin; the save task
+    // writes .srm saves to SD.
+    static constexpr uint32_t kStack[4] = {3072, 2560, 3584, 4096};
+    struct TaskMem { StackType_t* stack; StaticTask_t* tcb; };
+    TaskMem task_mem_[4]{};
+
+    bool task_mem_alloc() {
+      for (int i = 0; i < 4; i++) {
+        task_mem_[i].stack = (StackType_t*)heap_caps_malloc(kStack[i], MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        task_mem_[i].tcb = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!task_mem_[i].stack || !task_mem_[i].tcb) return false;
+      }
+      return true;
     }
 
     /* ---- battery-backed SRAM ---- */

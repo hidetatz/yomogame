@@ -19,6 +19,7 @@
 
 #include "hw_config.h"
 #include "../scene.h"
+#include "../menu_ui.h"
 #include "../frame_pusher.h"
 
 extern "C" {
@@ -62,6 +63,8 @@ class GbScene : public Scene {
         state_ = State::DEAD;
         return;
       }
+      ui::MenuSound::get().attach(ctx.audio);   // the cursor sound while the list shows
+      list_.begin(ctx.screen, ui::Sys::Gb, roms_[0], sizeof(roms_[0]), rom_count_, saves_);
       selected_ = 0;
       dirty_ = true;
       prev_ = ctx.buttons.get();
@@ -79,6 +82,7 @@ class GbScene : public Scene {
     }
 
     bool owns_overlay() override { return state_ == State::RUN; }
+    uint16_t overlay_bg() override { return state_ == State::RUN ? TFT_BLACK : list_.background(); }
 
   private:
     static constexpr int GBW = LCD_WIDTH;              // 160
@@ -102,6 +106,9 @@ class GbScene : public Scene {
     input::Buttons* buttons_{nullptr};
 
     char roms_[kMaxRoms][kNameMax];
+    bool saves_[kMaxRoms]{};    // the ROM has a save on SD
+    ui::RomList list_;
+    ui::KeyRepeat key_up_, key_down_;
     int rom_count_{0};
     int selected_{0};
     bool dirty_{true};
@@ -121,7 +128,8 @@ class GbScene : public Scene {
     uint32_t save_size_{0};
     char sav_path_[kNameMax + 8]{};
     volatile bool sram_dirty_{false};
-    volatile uint32_t sram_dirty_at_{0};
+    volatile uint32_t sram_dirty_at_{0};      // last write
+    volatile uint32_t sram_dirty_since_{0};   // first write since the last save
     volatile uint32_t sram_write_bytes_{0};   // writes in the current RAM-enabled window
     volatile uint8_t  sram_banks_touched_{0}; // bitmask of cart_ram_bank written this window
     bool prev_en_ram_{false};
@@ -140,16 +148,24 @@ class GbScene : public Scene {
     const char* save_pending_why_{""};
 
     // A real in-game save writes a large burst (a good fraction of the cart's
-    // SRAM, and/or to a bank other than 0) and then disables cart RAM. Smaller
-    // bank-0-only bursts are scratch use (e.g. Pokemon Gen 1 sprite
-    // decompression) and are not saved. The byte threshold scales with the
-    // cart's save size (see save_burst_threshold()): fixed at 4096 for large
-    // multi-bank saves (Pokemon), but proportionally smaller for carts with
-    // little SRAM (e.g. MBC2's ~512 bytes), which would otherwise never clear
-    // a fixed 4096-byte bar and always fall back to the 2-minute safety flush.
+    // SRAM, and/or to a bank other than 0) and then disables cart RAM: saved
+    // right away. Smaller bank-0-only bursts are scratch use (e.g. Pokemon
+    // Gen 1 sprite decompression) and wait for the quiet rule below. The byte
+    // threshold scales with the cart's save size (see save_burst_threshold()):
+    // fixed at 4096 for large multi-bank saves (Pokemon), but proportionally
+    // smaller for carts with little SRAM (e.g. MBC2's ~512 bytes), which would
+    // otherwise never clear a fixed 4096-byte bar.
     static constexpr uint32_t kSaveBurstBytesMax = 4096;
     static constexpr uint32_t kSaveBurstBytesMin = 64;
-    static constexpr uint32_t kSaveFallbackMs = 120000;   // last-resort flush
+    // Games that keep cart RAM enabled all the time (Wario Land II enables it
+    // at power-on and never disables it) never close a window: their RAM is
+    // saved once it has changed and then gone kSaveQuietMs without a write,
+    // or, if it keeps being written, every kSaveMaxAgeMs. (This was a single
+    // 2-minute quiet period, which Wario Land II's autosaves practically
+    // never met: its saves were lost.) Writes go out only if the RAM differs
+    // from what is on disk, on the background writer.
+    static constexpr uint32_t kSaveQuietMs = 3000;
+    static constexpr uint32_t kSaveMaxAgeMs = 60000;
 
     uint32_t save_burst_threshold() const {
       uint32_t t = save_size_ / 4;
@@ -171,98 +187,23 @@ class GbScene : public Scene {
     /* ---- SD / PICK ---- */
 
     void scan_roms() {
-      rom_count_ = 0;
-      File root = SD.open("/gb");
-      if (!root) return;
-      for (File f = root.openNextFile(); f && rom_count_ < kMaxRoms; f = root.openNextFile()) {
-        if (!f.isDirectory()) {
-          String n = f.name();
-          if (n.endsWith(".gb") || n.endsWith(".GB") || n.endsWith(".gbc") || n.endsWith(".GBC")) {
-            strncpy(roms_[rom_count_], f.name(), sizeof(roms_[0]) - 1);
-            roms_[rom_count_][sizeof(roms_[0]) - 1] = '\0';
-            rom_count_++;
-          }
-        }
-        f.close();
-      }
-      root.close();
-
-      if (rom_count_ > 1) {
-        qsort(roms_, rom_count_, sizeof(roms_[0]), [](const void* a, const void* b) {
-          return strcasecmp((const char*)a, (const char*)b);
-        });
-      }
+      rom_count_ = ui::scan_roms("/gb", {".gb", ".gbc"}, roms_[0], sizeof(roms_[0]), kMaxRoms, saves_, ".sav");
     }
 
     // Returns non-null to switch away (back to the game-select screen).
     Scene* tick_pick(Context& ctx) {
-      if (dirty_) { draw_pick(ctx); dirty_ = false; }
+      if (dirty_) { list_.draw(selected_, ctx.power.status()); dirty_ = false; }
       input::ButtonState b = ctx.buttons.get();
       if (b.A && !prev_.A) { start_emu(ctx); prev_ = b; return nullptr; }
       if (b.B && !prev_.B) { return make_select_scene(); }
-      int prev_selected = selected_, prev_top = list_top();
-      if (b.DOWN && !prev_.DOWN && selected_ < rom_count_ - 1) selected_++;
-      if (b.UP   && !prev_.UP   && selected_ > 0)              selected_--;
-      // Cursor moves repaint only what changed: a full redraw starts with
-      // fillScreen, which shows as a black flash on every move.
-      if (selected_ != prev_selected) {
-        if (list_top() != prev_top) {
-          draw_rows(ctx.screen);
-        } else {
-          draw_row(ctx.screen, prev_selected);
-          draw_row(ctx.screen, selected_);
-        }
-      }
+      // pressed: wraps around the ends; held: repeats, stopping at them
+      int moved_from = selected_;
+      selected_ = ui::list_move(selected_, rom_count_, key_up_, key_down_, b.UP, b.DOWN);
+      if (selected_ != moved_from) ui::MenuSound::get().cursor();
+      list_.select(selected_);
+      list_.tick(millis(), ctx.power.status());
       prev_ = b;
       return nullptr;
-    }
-
-    void draw_pick(Context& ctx) {
-      TFT_eSPI& s = ctx.screen;
-      s.fillScreen(TFT_BLACK);
-      s.setTextDatum(TC_DATUM);
-      s.setTextColor(TFT_PURPLE, TFT_BLACK);
-      s.drawString("SELECT ROM", SCREEN_W / 2, 10, 2);
-      draw_rows(s);
-      s.setTextDatum(TC_DATUM);
-      s.setTextColor(TFT_PURPLE, TFT_BLACK);
-      s.drawString("A: play   B: back", SCREEN_W / 2, 210, 2);
-    }
-
-    static constexpr int kRows = 6;
-
-    // First ROM in the visible window; the list scrolls once the cursor
-    // passes the last row.
-    int list_top() const { return selected_ < kRows ? 0 : selected_ - (kRows - 1); }
-
-    // The visible window of ROM names. Each row's bar overwrites the old
-    // row, so this is safe to call without clearing the screen first.
-    void draw_rows(TFT_eSPI& s) {
-      for (int i = 0; i < kRows && list_top() + i < rom_count_; i++) draw_row(s, list_top() + i);
-    }
-
-    // Copies name into out, cut short with "..." if it is wider than max_w
-    // pixels in font 1.
-    static void fit_name(TFT_eSPI& s, const char* name, int max_w, char* out, size_t out_size) {
-      strncpy(out, name, out_size - 1);
-      out[out_size - 1] = '\0';
-      if (s.textWidth(out, 1) <= max_w) return;
-      int dots = s.textWidth("...", 1);
-      for (size_t len = strlen(out); len > 0 && s.textWidth(out, 1) + dots > max_w; ) out[--len] = '\0';
-      strncat(out, "...", out_size - strlen(out) - 1);
-    }
-
-    // One ROM name, at its row in the current window.
-    void draw_row(TFT_eSPI& s, int idx) {
-      const int bar_h = 18;
-      int y = 45 + (idx - list_top()) * 28;   // vertical center of this row
-      bool sel = idx == selected_;
-      s.setTextDatum(ML_DATUM);   // middle-left: vertically centers the text in its bar
-      s.fillRect(6, y - bar_h / 2, SCREEN_W - 12, bar_h, sel ? TFT_LIGHTGREY : TFT_BLACK);
-      s.setTextColor(sel ? TFT_BLACK : TFT_LIGHTGREY, sel ? TFT_LIGHTGREY : TFT_BLACK);
-      char shown[kNameMax];
-      fit_name(s, roms_[idx], SCREEN_W - 24, shown, sizeof(shown));
-      s.drawString(shown, 12, y, 1);
     }
 
     /* ---- Peanut-GB callbacks (priv == this) ----
@@ -285,8 +226,10 @@ class GbScene : public Scene {
     static void cb_ram_w(struct gb_s* g, const uint_fast32_t a, const uint8_t v) __attribute__((optimize("O2"))) {
       GbScene* self = static_cast<GbScene*>(g->direct.priv);
       self->cart_ram_[a] = v;
+      uint32_t now = millis();
+      if (!self->sram_dirty_) self->sram_dirty_since_ = now;
       self->sram_dirty_ = true;
-      self->sram_dirty_at_ = millis();
+      self->sram_dirty_at_ = now;
       if (self->sram_write_bytes_ < 0x40000) self->sram_write_bytes_++;
       self->sram_banks_touched_ |= (uint8_t)(1u << (g->cart_ram_bank & 7));
     }
@@ -442,12 +385,13 @@ class GbScene : public Scene {
       return h;
     }
 
-    // Runs on the emulator task, once per frame. Persists cart RAM to SD only
-    // when the game finishes a real save: it disables cart RAM after a large
-    // write burst (several KB, or any bank past 0). Bank-0-only scratch bursts
-    // are ignored. A 2-minute fallback covers games that never toggle the
-    // enable bit. The SD card is on its own SPI bus (HSPI), so the background
-    // write does not contend with the display.
+    // Runs on the emulator task, once per frame. Persists cart RAM to SD at
+    // once when the game finishes a real save (it disables cart RAM after a
+    // large write burst: several KB, or any bank past 0), and otherwise once
+    // the RAM has gone quiet after a change (kSaveQuietMs; kSaveMaxAgeMs if
+    // it never does), which covers games that never toggle the enable bit.
+    // The SD card is on its own SPI bus (HSPI), so the background write does
+    // not contend with the display.
     void poll_save() {
       if (!save_size_) return;
 
@@ -467,8 +411,11 @@ class GbScene : public Scene {
       }
       prev_en_ram_ = en;
 
-      if (sram_dirty_ && millis() - sram_dirty_at_ > kSaveFallbackMs)
-        commit_save("fallback");
+      if (sram_dirty_) {
+        uint32_t now = millis();
+        if (now - sram_dirty_at_ > kSaveQuietMs) commit_save("quiet");
+        else if (now - sram_dirty_since_ > kSaveMaxAgeMs) commit_save("periodic");
+      }
     }
 
     // Emulator task: snapshot cart RAM and hand it to the writer task.
