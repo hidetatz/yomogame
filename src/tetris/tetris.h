@@ -126,8 +126,8 @@ class TetrisScene : public Scene {
     unsigned long result_ready_at_{0};
     bool result_drawn_{false};
 
-    // The game's layout (disp_param_240x240) is 240x240; on a wider panel
-    // (V2's 320x240) it is drawn centred, with the sides left black. The
+    // The game's layout (disp_param_240x240) is 240x240; on the 320x240
+    // panel it is drawn centred, with the sides left black. The
     // viewport offsets and clips every draw, sprites included. The setup
     // screen uses the whole panel.
     static void game_viewport(TFT_eSPI& s) {
@@ -140,8 +140,7 @@ class TetrisScene : public Scene {
 
     static constexpr int kRowX = 12, kRowY0 = 42, kRowPitch = 42;   // label, then its options
     static constexpr int kChipW = 56, kChipH = 22, kChipGap = 6;
-    // the animated well on the right, where there is room for it (not on V1)
-    static constexpr bool kPanel = SCREEN_W >= 320;
+    // the animated well on the right
     static constexpr int kPanelW = 84, kPanelH = 168, kPanelX = SCREEN_W - 14 - kPanelW, kPanelY = 44;
     static constexpr int kWell = 72;   // the well icon at 3/2
     // Starting level: the fall-speed table goes well past 20. Garbage: of
@@ -160,17 +159,15 @@ class TetrisScene : public Scene {
       s.resetViewport();
       s.fillScreen(t.screen);
       header_.draw(s, ui::Sys::Tetris, nullptr);
-      if (kPanel) {
-        s.fillRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x081314));
-        s.drawRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x1e3d3b));
-        ui::text(s, "BEST", kPanelX + 6, kPanelY + 10, t.dim, ui::rgb(0x081314), 1, ML_DATUM);
-        best_drawn_ = -1;
-        if (!panel_) {
-          panel_ = new TFT_eSprite(&s);
-          if (!panel_->createSprite(kWell, kWell)) { delete panel_; panel_ = nullptr; }
-        }
-        panel_key_ = -1;
+      s.fillRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x081314));
+      s.drawRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x1e3d3b));
+      ui::text(s, "BEST", kPanelX + 6, kPanelY + 10, t.dim, ui::rgb(0x081314), 1, ML_DATUM);
+      best_drawn_ = -1;
+      if (!panel_) {
+        panel_ = new TFT_eSprite(&s);
+        if (!panel_->createSprite(kWell, kWell)) { delete panel_; panel_ = nullptr; }
       }
+      panel_key_ = -1;
       ui::key_hints(s, 231, t.dim, t.screen, t.key_a, "PLAY", t.key_b, "BACK");
       if (!row_) {
         row_ = new TFT_eSprite(&s);
@@ -232,7 +229,6 @@ class TetrisScene : public Scene {
     // The selected mode's best (TetrisRecords) under "BEST" in the panel.
     int best_drawn_{-1};
     void draw_best(TFT_eSPI& s) {
-      if (!kPanel) return;
       int key = (int)selected_mode_;
       if (key == best_drawn_) return;
       best_drawn_ = key;

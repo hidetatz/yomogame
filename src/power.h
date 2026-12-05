@@ -4,9 +4,7 @@
 
 #include "board.h"
 
-#if defined(YOMOGAME_BOARD_V2)
 #include <Wire.h>
-#endif
 
 namespace power {
 
@@ -36,43 +34,9 @@ struct Status {
   bool valid{false};       // false until the first successful read
   int battery_mv{0};
   int percent{0};
-  bool usb_power{false};   // V1: unknown, always false
-  bool charging{false};    // V1: unknown, always false
+  bool usb_power{false};
+  bool charging{false};
 };
-
-#if defined(YOMOGAME_BOARD_V1)
-
-// VBAT_SENSE ADC (100k/100k divider off VSYS_SW, design.md).
-class Power {
-  public:
-    void begin() {
-      analogReadResolution(12);
-      analogSetPinAttenuation(board::pinVbatSense, ADC_11db);
-    }
-
-    // Call every few seconds.
-    void poll() {
-      long sum = 0;
-      for (int i = 0; i < kSamples; i++) sum += analogRead(board::pinVbatSense);
-      float raw_avg = sum / (float)kSamples;
-      int mv = (int)(raw_avg / 4095.0f * 3300.0f * 2.0f); // undo the 100k/100k divider
-      status_.valid = true;
-      status_.battery_mv = mv;
-      status_.percent = percent_from_mv(mv);
-    }
-
-    Status status() const { return status_; }
-
-    // No way to cut the battery from firmware on V1 (no ship mode).
-    bool low_battery_shutdown_due() const { return false; }
-    void enter_ship_mode() {}
-
-  private:
-    static constexpr int kSamples = 16; // oversample to smooth out ADC noise
-    Status status_;
-};
-
-#elif defined(YOMOGAME_BOARD_V2)
 
 // BQ25895 charger (U2) over I2C. Register settings and the reasons for them
 // are in design_v2.md sec 1.1-1.2.
@@ -244,7 +208,5 @@ class Power {
       return Wire.endTransmission() == 0;
     }
 };
-
-#endif
 
 } // namespace power

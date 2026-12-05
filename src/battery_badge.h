@@ -95,14 +95,11 @@ class BatteryBadge {
 };
 
 // Where the games show it: the top of the 32px right of a 256-wide picture
-// (SNES, NES), which the GB and Tetris (240 wide) leave free too. V1's
-// panel has no room beside the pictures: none there.
-static constexpr bool kGameBattery = SCREEN_W >= 320;
+// (SNES, NES), which the GB and Tetris (240 wide) leave free too.
 static constexpr int kGameBatteryX = SCREEN_W - 32, kGameBatteryY = 4;
 
 // For scenes drawing through TFT_eSPI: redraw the games' badge if needed.
 inline void push_game_battery(BatteryBadge& badge, TFT_eSPI& tft, const power::Status& st, bool force = false) {
-  if (!kGameBattery) return;
   if (badge.update(tft, st, force)) badge.sprite()->pushSprite(kGameBatteryX, kGameBatteryY);
 }
 

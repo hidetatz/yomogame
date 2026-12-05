@@ -89,7 +89,7 @@ class GbScene : public Scene {
     static constexpr int GBH = LCD_HEIGHT;             // 144
     static constexpr int OUTW = GBW * 3 / 2;           // 240 (1.5x, aspect-correct)
     static constexpr int OUTH = GBH * 3 / 2;           // 216
-    static constexpr int OFFX = (SCREEN_W - OUTW) / 2; // V1: 0,  V2: 40
+    static constexpr int OFFX = (SCREEN_W - OUTW) / 2; // 40
     static constexpr int OFFY = (SCREEN_H - OUTH) / 2; // 12
     static constexpr int kMaxRoms = 24;
     // FAT long names are at most 255 chars, so every name fits whole (a

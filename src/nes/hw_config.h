@@ -27,12 +27,11 @@ inline SPIClass& sd_spi_bus() {
   return bus;
 }
 
-// Card-detect switch, where the board has one (V2: DET_B on SD_CD, DET_A on
-// GND, no external pull-up). Only used to tell "no card" apart from "mount
-// failed" in the error message, so a wrong polarity guess is harmless.
-// Returns true if a card is present or the board can't tell.
+// Card-detect switch (DET_B on SD_CD, DET_A on GND, no external pull-up).
+// Only used to tell "no card" apart from "mount failed" in the error
+// message, so a wrong polarity guess is harmless. Returns true if a card is
+// present.
 inline bool sd_card_present() {
-  if (board::pinSdCd < 0) return true;
   pinMode(board::pinSdCd, INPUT_PULLUP);
   delayMicroseconds(50);
   return digitalRead(board::pinSdCd) == LOW;   // switch closes to GND when a card is in

@@ -115,11 +115,6 @@ class SnesScene : public Scene {
       s.setTextColor(grey(s), TFT_BLACK);
       s.setTextDatum(MC_DATUM);
 
-      if (SCREEN_W < kW) {
-        s.drawString("SNES NEEDS A 320x240 SCREEN", SCREEN_W / 2, SCREEN_H / 2, 1);
-        state_ = State::DEAD;
-        return;
-      }
       if (!SD.begin(SD_CS, sd_spi_bus(), 10000000)) {
         s.drawString(sd_mount_error(), SCREEN_W / 2, SCREEN_H / 2, 1);
         state_ = State::DEAD;
@@ -168,7 +163,7 @@ class SnesScene : public Scene {
     enum class State { PICK, ERROR, RUN, DEAD };
 
     static constexpr int kW = SNESCORE_W;               // 256
-    static constexpr int kOffX = (SCREEN_W - kW) / 2;    // 32 on V2
+    static constexpr int kOffX = (SCREEN_W - kW) / 2;    // 32
     static constexpr int kMaxRoms = 24;
     static constexpr int kNameMax = 256;                 // FAT long names fit whole
     static constexpr int kLcdRows = 8;                   // LCD DMA chunk: 8 lines (4KB)
@@ -804,7 +799,7 @@ class SnesScene : public Scene {
     BatteryBadge battery_{BatteryBadge::Layout::Stacked};
 
     void draw_battery() {
-      if (!kGameBattery || !battery_.update(*screen_, power_->status())) return;
+      if (!battery_.update(*screen_, power_->status())) return;
       const uint16_t* px = battery_.pixels();   // big-endian already; PSRAM, so copied for DMA
       int w = battery_.width(), h = battery_.height();
       memcpy(lcd_buf_[0], px, w * h * 2);

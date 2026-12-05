@@ -411,7 +411,7 @@ class MainLoop {
       s.drawString("Connect USB to charge", SCREEN_W / 2, SCREEN_H / 2 + 20, 2);
       delay(3000);
       power_.enter_ship_mode();
-      // Only reached if ship mode isn't available (V1) or the write failed.
+      // Only reached if the ship-mode write failed.
       for (;;) delay(1000);
     }
 };

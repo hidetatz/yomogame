@@ -111,17 +111,14 @@ class NesScene : public Scene {
     // truncated name would open the wrong file).
     static constexpr int kNameMax = 256;
 
-    // NES output is the full, uncropped 256x240 frame (see osd.cpp). If the
-    // panel fits it (V2's 320x240), show it 1:1 centred; otherwise (V1's
-    // 240x240) scale it down width-first, aspect-correct, letterboxed
-    // top/bottom (240 * 240/256 = 225 tall).
+    // NES output is the full, uncropped 256x240 frame (see osd.cpp), shown
+    // 1:1 centred on the 320x240 panel.
     static constexpr int NESW = 256;
     static constexpr int NESH = 240;
-    static constexpr bool kFits = SCREEN_W >= NESW && SCREEN_H >= NESH;
-    static constexpr int OUTW = kFits ? NESW : SCREEN_W;
-    static constexpr int OUTH = kFits ? NESH : OUTW * NESH / NESW;
-    static constexpr int OFFX = (SCREEN_W - OUTW) / 2;   // V1: 0,  V2: 32
-    static constexpr int OFFY = (SCREEN_H - OUTH) / 2;   // V1: 7,  V2: 0
+    static constexpr int OUTW = NESW;
+    static constexpr int OUTH = NESH;
+    static constexpr int OFFX = (SCREEN_W - OUTW) / 2;   // 32
+    static constexpr int OFFY = (SCREEN_H - OUTH) / 2;   // 0
 
     State state_{State::DEAD};
     TFT_eSPI* screen_{nullptr};

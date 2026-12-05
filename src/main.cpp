@@ -22,7 +22,7 @@ void setup() {
   static TFT_eSPI screen;
   screen.init();
   digitalWrite(TFT_BL, LOW); // hide stale GRAM contents until cleared below
-  // Landscape. On V2 the 240x320 portrait panel is mounted with its FPC edge
+  // Landscape. The 240x320 portrait panel is mounted with its FPC edge
   // to the right (seen from the front), which is rotation 1; if the picture
   // comes out upside down on real hardware, use 3.
   screen.setRotation(1);
