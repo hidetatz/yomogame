@@ -27,6 +27,9 @@ extern "C" {
 #include "gb_config.h"
 #include "peanut_gb.h"
 #include "minigb_apu.h"
+#ifdef GB_LINK
+#include "gb_link.h"
+#endif
 void gb_bind_apu(struct minigb_apu_ctx* apu);
 }
 
@@ -69,6 +72,12 @@ class GbScene : public Scene {
       dirty_ = true;
       prev_ = ctx.buttons.get();
       state_ = State::PICK;
+#ifdef GB_AUTOSTART
+      // development: start the named ROM straight away (env:v2-gb-link with GB_ROM set)
+      for (int i = 0; i < rom_count_; i++) Serial.printf("[gb] rom: %s\n", roms_[i]);
+      for (int i = 0; i < rom_count_; i++)
+        if (strcmp(roms_[i], GB_AUTOSTART) == 0) { selected_ = i; start_emu(ctx); break; }
+#endif
     }
 
     Scene* tick(Context& ctx) override {
@@ -178,6 +187,20 @@ class GbScene : public Scene {
     FramePusher pusher_;
     StreamBufferHandle_t audio_ring_{nullptr};
     TaskHandle_t emu_task_{nullptr};
+#ifdef GB_LINK
+    // measured: ~2.1KB used (Pokemon Yellow, the link's rx wait included);
+    // internal RAM is short with Wi-Fi up
+    static constexpr uint32_t kEmuStack = 6144;     // bytes
+#else
+    static constexpr uint32_t kEmuStack = 20480;    // bytes
+#endif
+    static constexpr uint32_t kSaveStack = 6144;
+#ifdef GB_LINK
+    StackType_t* emu_stack_{nullptr};
+    StackType_t* save_stack_{nullptr};
+    StaticTask_t* emu_tcb_{nullptr};
+    StaticTask_t* save_tcb_{nullptr};
+#endif
     int16_t last_sample_{0};
 
     // APU scratch: kept off the emulator task's stack.
@@ -280,12 +303,31 @@ class GbScene : public Scene {
       // would otherwise take the internal RAM first and can live in PSRAM.
       gb_ = (struct gb_s*)heap_caps_malloc(sizeof(struct gb_s), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
       if (!gb_) { fail(ctx, "GB ALLOC FAILED"); return; }
+#ifdef GB_LINK
+      // The tasks' stacks next, while internal RAM is still in one piece:
+      // once Wi-Fi, the save file and the ROM have had theirs, enough may
+      // be free in total but not 20KB in one block (Pokemon Yellow: 26KB
+      // free, emu task failed).
+      emu_stack_ = (StackType_t*)heap_caps_malloc(kEmuStack, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      emu_tcb_ = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      save_stack_ = (StackType_t*)heap_caps_malloc(kSaveStack, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      save_tcb_ = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (!emu_stack_ || !emu_tcb_ || !save_stack_ || !save_tcb_) { fail(ctx, "OUT OF MEMORY (STACKS)"); return; }
+      // Wi-Fi's internal RAM next, before the ROM can take it.
+      Serial.printf("[gblink] internal free before radio %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      link::begin_radio();
+      Serial.printf("[gblink] internal free after radio %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#endif
 
       File f = SD.open(path, FILE_READ);
       if (!f) { fail(ctx, "ROM OPEN FAILED"); return; }
       rom_size_ = f.size();
       // ROM is read on every opcode fetch: prefer fast internal RAM, fall back
       // to PSRAM for large carts.
+#ifdef GB_LINK
+      // leave Wi-Fi room to work, and the tasks and audio ring below theirs
+      if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= rom_size_ + kLinkReserve)
+#endif
       rom_ = (uint8_t*)heap_caps_malloc(rom_size_, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
       if (!rom_) rom_ = (uint8_t*)heap_caps_malloc(rom_size_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
       if (!rom_) { f.close(); fail(ctx, "ROM ALLOC FAILED"); return; }
@@ -332,6 +374,9 @@ class GbScene : public Scene {
       }
 
       gb_init_lcd(gb_, &cb_line);
+#ifdef GB_LINK
+      link::attach(gb_);
+#endif
       minigb_apu_audio_init(&apu_);
       gb_bind_apu(&apu_);
 
@@ -343,7 +388,17 @@ class GbScene : public Scene {
       // ~185ms of slack @ 22050Hz mono (same size NES uses): absorbs the emu
       // task's occasional heavier frames (ROM bank switches) without an
       // audible underrun, without adding much input-to-audio lag.
+#ifdef GB_LINK
+      // in PSRAM: the internal RAM is short with Wi-Fi up
+      {
+        static StaticStreamBuffer_t ring_ctl;
+        uint8_t* ring_mem = (uint8_t*)heap_caps_malloc(8192 + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        audio_ring_ = ring_mem ? xStreamBufferCreateStatic(8192, 1, ring_mem, &ring_ctl) : nullptr;
+      }
+#else
       audio_ring_ = xStreamBufferCreate(8192, 1);
+#endif
+      if (!audio_ring_) { fail(ctx, "OUT OF MEMORY (AUDIO)"); return; }
       ctx.audio.set_source(&audio_fill, this);
 
       screen_->fillScreen(TFT_BLACK);   // wipe the ROM picker
@@ -353,11 +408,29 @@ class GbScene : public Scene {
       // push). Without its buffer, saves fall back to writing inline.
       if (save_size_) {
         save_buf_ = (uint8_t*)heap_caps_malloc(save_size_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#ifdef GB_LINK
+        if (save_buf_)
+          save_task_ = xTaskCreateStaticPinnedToCore(&save_trampoline, "gbsave", kSaveStack, this, 1, save_stack_, save_tcb_, 0);
+#else
         if (save_buf_ &&
-            xTaskCreatePinnedToCore(&save_trampoline, "gbsave", 6144, this, 1, &save_task_, 0) != pdPASS)
+            xTaskCreatePinnedToCore(&save_trampoline, "gbsave", kSaveStack, this, 1, &save_task_, 0) != pdPASS)
           save_task_ = nullptr;
+#endif
       }
-      xTaskCreatePinnedToCore(&trampoline, "gb", 20480, this, 2, &emu_task_, 1);
+#ifdef GB_LINK
+      emu_task_ = xTaskCreateStaticPinnedToCore(&trampoline, "gb", kEmuStack, this, 2, emu_stack_, emu_tcb_, 1);
+      if (!emu_task_) {
+#else
+      if (xTaskCreatePinnedToCore(&trampoline, "gb", kEmuStack, this, 2, &emu_task_, 1) != pdPASS) {
+#endif
+        Serial.printf("[gb] emu task: out of memory (internal free %u)\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        fail(ctx, "OUT OF MEMORY");
+        return;
+      }
+#ifdef GB_LINK
+      Serial.printf("[gblink] running, internal free %u (largest %u)\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                    heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+#endif
     }
 
     void fail(Context& ctx, const char* msg) {
@@ -481,6 +554,20 @@ class GbScene : public Scene {
         if (b.LEFT)   jp &= ~JOYPAD_LEFT;
         if (b.UP)     jp &= ~JOYPAD_UP;
         if (b.DOWN)   jp &= ~JOYPAD_DOWN;
+#ifdef GB_AUTOPRESS
+        // development: scripted presses (Tetris: 2PLAYER, then START through
+        // the music / height screens into a game), 6 frames each
+        {
+          static uint32_t frame = 0;
+          static const struct { uint32_t at; uint8_t key; } script[] = {
+            {180, JOYPAD_RIGHT}, {240, JOYPAD_START}, {420, JOYPAD_START},
+            {600, JOYPAD_START}, {780, JOYPAD_START}, {960, JOYPAD_START},
+          };
+          for (const auto& k : script)
+            if (frame >= k.at && frame < k.at + 6) jp &= ~k.key;
+          frame++;
+        }
+#endif
         gb_->direct.joypad = jp;
 
         // Auto frame skip. The audio ring's fill level says whether we keep
@@ -513,6 +600,9 @@ class GbScene : public Scene {
         xStreamBufferSend(audio_ring_, apu_mono_, sizeof(apu_mono_), portMAX_DELAY);
 
         poll_save();
+#ifdef GB_LINK
+        link::tick();
+#endif
 
         // The ring-send above yields when the emulator is keeping up; this is
         // just WDT insurance for when it is not.
@@ -521,6 +611,9 @@ class GbScene : public Scene {
     }
     // Audio ring thresholds for auto frame skip, in bytes (one GB frame of
     // mono audio is kMono * 2 = ~740 bytes; the ring holds 8192).
+#ifdef GB_LINK
+    static constexpr size_t kLinkReserve = 64 * 1024;   // Wi-Fi's working room + emu stack + audio ring
+#endif
     static constexpr size_t kSkipOnBytes  = kMono * 2 * 3;   // < ~3 frames buffered
     static constexpr size_t kSkipOffBytes = kMono * 2 * 8;   // > ~8 frames buffered
 
@@ -545,6 +638,13 @@ class GbScene : public Scene {
                     (unsigned long)perf_skipped_, (unsigned long)perf_frames_,
                     gb_->cgb.cgbMode ? "CGB" : "DMG",
                     gb_->cgb.doubleSpeed ? " double-speed" : "");
+#ifdef GB_LINK
+      link::log_stats();
+      Serial.printf("[gblink] internal free %u (largest %u), stack headroom emu %u save %u\n",
+                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                    (unsigned)uxTaskGetStackHighWaterMark(emu_task_),
+                    save_task_ ? (unsigned)uxTaskGetStackHighWaterMark(save_task_) : 0u);
+#endif
       perf_t0_ = now;
       perf_frames_ = perf_skipped_ = perf_emu_us_ = perf_skip_us_ = 0;
     }

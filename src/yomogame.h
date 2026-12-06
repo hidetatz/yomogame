@@ -210,6 +210,9 @@ class BootScene : public Scene {
 #ifdef SNES_AUTOSTART
         return new snes::SnesScene();   // development (env:v2-snes-dev)
 #endif
+#ifdef GB_AUTOSTART
+        return new gb::GbScene();       // development (env:v2-gb-link with GB_ROM set)
+#endif
         return new SelectScene();
       }
       return this;

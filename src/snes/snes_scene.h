@@ -27,6 +27,7 @@
 #include "../tetris/tetris_sound.h"
 #include "../nes/hw_config.h"
 #include "snescore.h"
+#include "../link_test.h"
 
 // Log output that never waits. The USB serial port counts as connected
 // whenever the cable is in, even with no program reading it; then a write
@@ -64,7 +65,11 @@ extern "C" void snes_log(const char* line) { snes_write(line, strlen(line)); }
 // kSnesReserve of internal RAM is always left over: SD writes (.srm saves)
 // and the drivers need it after the core is up (the scene's task stacks are
 // taken before the core: SnesScene::task_mem_alloc).
+#if defined(LINK_TEST) && defined(LINK_RESERVE_KB)
+static constexpr size_t kSnesReserve = LINK_RESERVE_KB * 1024;   // Wi-Fi's working memory
+#else
 static constexpr size_t kSnesReserve = 6 * 1024;
+#endif
 
 extern "C" void* snes_alloc_fast(size_t n) {
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= n + kSnesReserve) {
@@ -134,6 +139,7 @@ class SnesScene : public Scene {
       state_ = State::PICK;
 #ifdef SNES_AUTOSTART
       // development: start the named ROM straight away (env:v2-snes-dev)
+      for (int i = 0; i < rom_count_; i++) snes_logf("[snes] rom: %s\n", roms_[i]);
       for (int i = 0; i < rom_count_; i++) {
         if (strcmp(roms_[i], SNES_AUTOSTART) == 0) { selected_ = i; start(ctx); break; }
       }
@@ -300,6 +306,9 @@ class SnesScene : public Scene {
       ::Sound::wait_loaded();   // Tetris's sound preload reads LittleFS: let it finish first
       LittleFS.end();   // mounted for the boot chime; this scene never returns
       // The LCD's DMA buffers first: the core takes all the internal RAM it can.
+#ifdef LINK_TEST
+      link_test::begin(snes_logf);   // Wi-Fi takes its internal RAM before the core
+#endif
       if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
       // The tasks' stacks too, before the core takes what is left: made
       // after it, a stack could find no block big enough in fragmented
@@ -398,6 +407,9 @@ class SnesScene : public Scene {
       int size;
       uint8_t* ram = snescore_sram(&size);
       if (!ram || !sram_copy_) vTaskDelete(nullptr);
+#ifdef LINK_AUTOPRESS
+      vTaskDelete(nullptr);   // measurement builds press buttons by themselves: keep the SD's saves untouched
+#endif
       for (int sec = 0;; sec++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         uint32_t c = crc32(ram, size);
@@ -449,6 +461,16 @@ class SnesScene : public Scene {
       select_held_ = b.SELECT;
       if (b.START) pad |= PAD_START;
       if (select_tap_frames_ > 0) { pad |= PAD_SELECT; select_tap_frames_--; }
+#ifdef LINK_AUTOPRESS
+      // measurement builds: get past title screens into play without anyone
+      // at the buttons (START, A, START, A, A at 6/9/12/15/18s, 6 frames each)
+      {
+        static const uint32_t at[] = {360, 540, 720, 900, 1080};
+        static const uint16_t key[] = {PAD_START, PAD_A, PAD_START, PAD_A, PAD_A};
+        for (int i = 0; i < 5; i++)
+          if (run_index_ >= at[i] && run_index_ < at[i] + 6) pad |= key[i];
+      }
+#endif
       return pad;
     }
     bool select_held_{false};
@@ -465,6 +487,9 @@ class SnesScene : public Scene {
       for (;;) {
         uint32_t t0 = micros();
         snescore_set_pad(read_pad());
+#ifdef LINK_TEST
+        link_test::frame();
+#endif
 
         // Every other frame is drawn (30fps); while running late, only after
         // kMaxSkip skipped ones. Only with an output frame free (the display
@@ -535,6 +560,9 @@ class SnesScene : public Scene {
                     perf_rendered_ ? perf_drawn_us_ / 1000.0f / perf_rendered_ : 0.0f,
                     skipped ? (perf_[0] - perf_drawn_us_) / 1000.0f / skipped : 0.0f,
                     perf_[1] / 1000.0f / n, perf_[2] / 1000.0f / n);
+#ifdef LINK_TEST
+      link_test::stats_log(snes_logf);
+#endif
 #ifdef SNES_PROFILE
       {
         float mhz = getCpuFrequencyMhz() * 1000.0f;   // cycles per ms

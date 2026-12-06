@@ -716,6 +716,25 @@ struct gb_s
 	/* Read byte from boot ROM at given address. */
 	uint8_t (*gb_bootrom_read)(struct gb_s*, const uint_fast16_t addr);
 
+#ifndef SERIAL_EXT_GUARD
+# define SERIAL_EXT_GUARD 8192 /* see gb_serial_ext_ready() */
+#endif
+	/* yomogame: external-clock (slave) side of a link. With enabled set,
+	 * a transfer the game starts on the external clock does not complete
+	 * by itself after SERIAL_CYCLES: it waits for the other side's clock,
+	 * which the front-end delivers with gb_serial_ext_clock() (from any
+	 * task). The byte is taken in at the next timing event (a few hundred
+	 * cycles at most with the LCD on, a frame with it off). */
+	struct
+	{
+		volatile bool enabled;
+		volatile bool pending;
+		volatile uint8_t rx;
+		/* Cycles the game must run after a byte is taken in before the
+		 * next one may be clocked (see SERIAL_EXT_GUARD). */
+		volatile int_fast32_t guard;
+	} serial_ext;
+
 	struct
 	{
 		bool gb_halt	: 1;
@@ -2411,7 +2430,9 @@ static PGB_HOT uint_fast16_t __gb_halt_cycles(const struct gb_s *gb)
 	static const uint_fast16_t TAC_CYCLES[4] = {1024, 16, 64, 256};
 	int_fast32_t halt_cycles = INT_FAST16_MAX;
 
-	if(gb->hram_io[IO_SC] & SERIAL_SC_TX_START)
+	if((gb->hram_io[IO_SC] & SERIAL_SC_TX_START) &&
+			!(gb->serial_ext.enabled &&
+			  !(gb->hram_io[IO_SC] & SERIAL_SC_CLOCK_SRC)))
 	{
 		int_fast32_t serial_cycles = (int_fast32_t)SERIAL_CYCLES -
 			(int_fast32_t)gb->counter.serial_count;
@@ -4056,8 +4077,28 @@ static PGB_HOT void __gb_process_cycles(struct gb_s *gb, uint_fast16_t inst_cycl
 			}
 		}
 
-		/* Check serial transmission. */
-		if(gb->hram_io[IO_SC] & SERIAL_SC_TX_START)
+		/* yomogame: a byte clocked in by the other side (serial_ext). */
+		if(gb->serial_ext.guard > 0)
+			gb->serial_ext.guard -= inst_cycles;
+		if(PGB_UNLIKELY(gb->serial_ext.pending))
+		{
+			gb->serial_ext.pending = false;
+			if((gb->hram_io[IO_SC] & (SERIAL_SC_TX_START | SERIAL_SC_CLOCK_SRC)) ==
+					SERIAL_SC_TX_START)
+			{
+				gb->hram_io[IO_SB] = gb->serial_ext.rx;
+				gb->hram_io[IO_SC] &= 0x01;
+				gb->hram_io[IO_IF] |= SERIAL_INTR;
+				gb->counter.serial_count = 0;
+				gb->serial_ext.guard = SERIAL_EXT_GUARD;
+			}
+		}
+
+		/* Check serial transmission. With serial_ext, an external-clock
+		 * transfer waits for gb_serial_ext_clock() instead. */
+		if((gb->hram_io[IO_SC] & SERIAL_SC_TX_START) &&
+				!(gb->serial_ext.enabled &&
+				  !(gb->hram_io[IO_SC] & SERIAL_SC_CLOCK_SRC)))
 		{
 			unsigned int serial_cycles = SERIAL_CYCLES_1KB;
 
@@ -4353,6 +4394,36 @@ void gb_init_serial(struct gb_s *gb,
 	gb->gb_serial_rx = gb_serial_rx;
 }
 
+/* yomogame: on a real cable the next byte cannot arrive sooner than one
+ * transfer (8 bits at 8192 Hz = 4096 cycles) plus the master's own work
+ * after the previous one. Games rely on that: the slave's serial interrupt
+ * re-arms SC at once with the byte it has, and its main loop puts the next
+ * one in place after (Pokemon Gen 1). Clocking again before the slave's main
+ * loop runs would send it the same byte twice and lose one it receives.
+ * The two emulators are not in step, so the slave enforces the gap in its own
+ * emulated cycles. */
+bool gb_serial_ext_ready(const struct gb_s *gb)
+{
+	return (gb->hram_io[IO_SC] & (SERIAL_SC_TX_START | SERIAL_SC_CLOCK_SRC)) ==
+			SERIAL_SC_TX_START && !gb->serial_ext.pending &&
+		gb->serial_ext.guard <= 0;
+}
+
+uint8_t gb_serial_ext_clock(struct gb_s *gb, uint8_t in)
+{
+	const uint8_t sc = gb->hram_io[IO_SC];
+
+	/* Not waiting on the external clock: nothing shifts, the other side
+	 * reads all ones (as with no cable). */
+	if((sc & (SERIAL_SC_TX_START | SERIAL_SC_CLOCK_SRC)) != SERIAL_SC_TX_START)
+		return 0xFF;
+
+	const uint8_t out = gb->hram_io[IO_SB];
+	gb->serial_ext.rx = in;
+	gb->serial_ext.pending = true;
+	return out;
+}
+
 uint8_t gb_colour_hash(struct gb_s *gb)
 {
 #define ROM_TITLE_START_ADDR	0x0134
@@ -4549,6 +4620,10 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 	 * automatically. */
 	gb->gb_serial_tx = NULL;
 	gb->gb_serial_rx = NULL;
+	gb->serial_ext.enabled = false;
+	gb->serial_ext.pending = false;
+	gb->serial_ext.rx = 0xFF;
+	gb->serial_ext.guard = 0;
 
 	gb->gb_bootrom_read = NULL;
 
@@ -4763,6 +4838,19 @@ void gb_init_serial(struct gb_s *gb,
 		    void (*gb_serial_tx)(struct gb_s*, const uint8_t),
 		    enum gb_serial_rx_ret_e (*gb_serial_rx)(struct gb_s*,
 			    uint8_t*));
+
+/**
+ * yomogame: the other side's clock shifted one whole byte. Only with
+ * gb->serial_ext.enabled. If the game is waiting on the external clock
+ * (SC = 0x80), returns its SB (what the other side receives) and takes `in`
+ * in at the next timing event (SB, SC bit 7 cleared, serial interrupt);
+ * otherwise returns 0xFF and changes nothing. May be called from another
+ * task than the one running the emulator.
+ */
+uint8_t gb_serial_ext_clock(struct gb_s *gb, uint8_t in);
+/* True when the game waits on the external clock and has had time to put
+ * its next byte in place: a gb_serial_ext_clock() now is taken in. */
+bool gb_serial_ext_ready(const struct gb_s *gb);
 
 /**
  * Obtains the save size of the game (size of the Cart RAM). Required by the
