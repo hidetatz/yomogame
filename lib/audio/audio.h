@@ -38,6 +38,9 @@ class Audio {
     int current_volume() const { return master_volume.load(); }
     int max_volume() const { return volume_max; }
     uint32_t volume_generation() const { return vol_generation.load(); }
+    // Counts presses of both volume buttons together (the in-game menu,
+    // e.g. the GB link cable): a scene opens its menu when this changes.
+    uint32_t menu_generation() const { return menu_gen.load(); }
 
   private:
     int pin_BCLK;
@@ -62,6 +65,7 @@ class Audio {
 
     Preferences prefs;
     std::atomic<uint32_t> vol_generation{0};
+    std::atomic<uint32_t> menu_gen{0};
     std::atomic<bool> initialized_{false};
 
     static void audio_task_trampoline(void* param) { static_cast<Audio*>(param)->audio_task(); }
@@ -139,40 +143,57 @@ class Audio {
       prefs.putInt("volume", clamped);
     }
 
-    // Tap = one step. Hold = one step immediately, then repeats every
-    // kRepeatIntervalMs after an initial kInitialDelayMs, until released.
+    // Tap = one step. Hold = one step, then repeats every kRepeatIntervalMs
+    // after an initial kInitialDelayMs, until released. Both buttons
+    // together = a menu request (menu_generation), no step: so a step waits
+    // until a button has been down kComboMs alone (or is released sooner),
+    // giving the other time to join.
     void volume_monitoring_task() {
+      static constexpr uint32_t kComboMs = 60;
       static constexpr uint32_t kInitialDelayMs = 350;
       static constexpr uint32_t kRepeatIntervalMs = 120;
 
-      input::VolumeButtonState prev;
-      uint32_t next_repeat_up = 0, next_repeat_down = 0;
+      struct Key { bool prev = false, fired = false; uint32_t since = 0, next = 0; };
+      Key up, down;
+      bool combo = false;   // both went down; nothing more until both are up
+
+      auto handle = [&](Key& k, bool now_down, int step, uint32_t now) {
+        if (now_down && !k.prev) { k.since = now; k.fired = false; }
+        if (now_down) {
+          if (!k.fired && now - k.since >= kComboMs) {
+            set_volume(master_volume.load() + step);
+            k.fired = true;
+            k.next = k.since + kInitialDelayMs;
+          } else if (k.fired && (int32_t)(now - k.next) >= 0) {
+            set_volume(master_volume.load() + step);
+            k.next = now + kRepeatIntervalMs;
+          }
+        } else if (k.prev && !k.fired) {
+          set_volume(master_volume.load() + step);   // a tap shorter than kComboMs
+        }
+        k.prev = now_down;
+      };
 
       while (true) {
         input::VolumeButtonState btns = vol.get();
         uint32_t now = millis();
 
-        if (btns.UP) {
-          if (!prev.UP) {
-            set_volume(master_volume.load() + 1);
-            next_repeat_up = now + kInitialDelayMs;
-          } else if (now >= next_repeat_up) {
-            set_volume(master_volume.load() + 1);
-            next_repeat_up = now + kRepeatIntervalMs;
-          }
+        if (combo) {
+          if (!btns.UP && !btns.DOWN) combo = false;
+        } else if (btns.UP && btns.DOWN) {
+          combo = true;
+          menu_gen.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          handle(up, btns.UP, +1, now);
+          handle(down, btns.DOWN, -1, now);
+          vTaskDelay(pdMS_TO_TICKS(15));
+          continue;
         }
-        if (btns.DOWN) {
-          if (!prev.DOWN) {
-            set_volume(master_volume.load() - 1);
-            next_repeat_down = now + kInitialDelayMs;
-          } else if (now >= next_repeat_down) {
-            set_volume(master_volume.load() - 1);
-            next_repeat_down = now + kRepeatIntervalMs;
-          }
-        }
-
-        prev = btns;
-        vTaskDelay(pdMS_TO_TICKS(30));
+        up = Key{}; down = Key{};
+        up.prev = up.fired = btns.UP;       // a button still down after the combo
+        down.prev = down.fired = btns.DOWN; // doesn't step on release
+        up.next = down.next = now + 0x40000000u;
+        vTaskDelay(pdMS_TO_TICKS(15));
       }
     }
 };

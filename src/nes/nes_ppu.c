@@ -27,12 +27,17 @@
  
 #define  FULLBG               (ppu.palette[0] | BG_TRANS)
  
-static ppu_t ppu;
+/* yomogame: allocated when the NES first runs, not static: the internal RAM
+ * is the other emulators' while NES isn't running (SNES needs all it can get). */
+#include <esp_heap_caps.h>
+static ppu_t *ppu_cur;
+#define ppu (*ppu_cur)
 
 
 void ppu_displaysprites(bool display)
 {
-   ppu.drawsprites = display;
+   if (ppu_cur)
+      ppu.drawsprites = display;
 }
 
 void ppu_setcontext(ppu_t *src_ppu)
@@ -82,6 +87,13 @@ ppu_t *ppu_create(void)
 {
    static bool pal_generated = false;
    ppu_t *temp;
+
+   if (NULL == ppu_cur)
+   {
+      ppu_cur = heap_caps_calloc(1, sizeof(ppu_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (NULL == ppu_cur)
+         return NULL;
+   }
 
    temp = malloc(sizeof(ppu_t));
    if (NULL == temp)

@@ -50,6 +50,7 @@ class GbScene : public Scene {
       screen_  = &ctx.screen;
       overlay_ = &ctx.overlay;
       buttons_ = &ctx.buttons;
+      audio_   = &ctx.audio;
 
       ctx.screen.fillScreen(TFT_BLACK);
       ctx.screen.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -73,7 +74,7 @@ class GbScene : public Scene {
       prev_ = ctx.buttons.get();
       state_ = State::PICK;
 #ifdef GB_AUTOSTART
-      // development: start the named ROM straight away (env:v2-gb-link with GB_ROM set)
+      // development: start the named ROM straight away (env:v2-gb-link-dev with GB_ROM set)
       for (int i = 0; i < rom_count_; i++) Serial.printf("[gb] rom: %s\n", roms_[i]);
       for (int i = 0; i < rom_count_; i++)
         if (strcmp(roms_[i], GB_AUTOSTART) == 0) { selected_ = i; start_emu(ctx); break; }
@@ -86,6 +87,9 @@ class GbScene : public Scene {
     }
 
     void exit(Context& ctx) override {
+#ifdef GB_LINK
+      link::end_radio();
+#endif
       ctx.audio.set_source(nullptr, nullptr);
       g_active_gb = nullptr;
     }
@@ -113,6 +117,7 @@ class GbScene : public Scene {
     TFT_eSPI* screen_{nullptr};
     volui::VolumeOverlay* overlay_{nullptr};
     input::Buttons* buttons_{nullptr};
+    audio::Audio* audio_{nullptr};
 
     char roms_[kMaxRoms][kNameMax];
     bool saves_[kMaxRoms]{};    // the ROM has a save on SD
@@ -313,10 +318,6 @@ class GbScene : public Scene {
       save_stack_ = (StackType_t*)heap_caps_malloc(kSaveStack, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
       save_tcb_ = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
       if (!emu_stack_ || !emu_tcb_ || !save_stack_ || !save_tcb_) { fail(ctx, "OUT OF MEMORY (STACKS)"); return; }
-      // Wi-Fi's internal RAM next, before the ROM can take it.
-      Serial.printf("[gblink] internal free before radio %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-      link::begin_radio();
-      Serial.printf("[gblink] internal free after radio %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 #endif
 
       File f = SD.open(path, FILE_READ);
@@ -325,7 +326,8 @@ class GbScene : public Scene {
       // ROM is read on every opcode fetch: prefer fast internal RAM, fall back
       // to PSRAM for large carts.
 #ifdef GB_LINK
-      // leave Wi-Fi room to work, and the tasks and audio ring below theirs
+      // keep Wi-Fi's RAM free (the cable can go in at any time), and room
+      // for it to work
       if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= rom_size_ + kLinkReserve)
 #endif
       rom_ = (uint8_t*)heap_caps_malloc(rom_size_, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -334,8 +336,8 @@ class GbScene : public Scene {
       f.read(rom_, rom_size_);
       f.close();
 
+      char title[17] = {0};
       {
-        char title[17] = {0};
         for (int i = 0; i < 16; i++) { uint8_t c = rom_[0x134 + i]; title[i] = (c >= 32 && c < 127) ? c : ' '; }
         uint8_t cgb = rom_[0x143];   // 0x80 = CGB-enhanced, 0xC0 = CGB-only
         Serial.printf("[gb] '%s'  CGB=%02x (%s)  MBC=%02x  size=%u\n",
@@ -375,7 +377,12 @@ class GbScene : public Scene {
 
       gb_init_lcd(gb_, &cb_line);
 #ifdef GB_LINK
-      link::attach(gb_);
+      link::attach(gb_, title);
+      menu_gen_ = ctx.audio.menu_generation();
+      pusher_.set_link_mark(&link_mark);
+#ifdef GB_AUTOSTART
+      link::begin_radio();   // development builds: the cable is in from the start
+#endif
 #endif
       minigb_apu_audio_init(&apu_);
       gb_bind_apu(&apu_);
@@ -428,7 +435,7 @@ class GbScene : public Scene {
         return;
       }
 #ifdef GB_LINK
-      Serial.printf("[gblink] running, internal free %u (largest %u)\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+      Serial.printf("[gblink] running (cable out), internal free %u (largest %u)\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 #endif
     }
@@ -538,6 +545,9 @@ class GbScene : public Scene {
 
     void emu_loop() __attribute__((optimize("O2"))) {
       for (;;) {
+#ifdef GB_LINK
+        if (audio_->menu_generation() != menu_gen_) run_menu();
+#endif
         // Rate-limit input polling to >=12ms so Button::read()'s 10ms debounce
         // always has a window, even when the loop runs fast (startup / after an
         // SD save drains the audio ring).
@@ -612,7 +622,9 @@ class GbScene : public Scene {
     // Audio ring thresholds for auto frame skip, in bytes (one GB frame of
     // mono audio is kMono * 2 = ~740 bytes; the ring holds 8192).
 #ifdef GB_LINK
-    static constexpr size_t kLinkReserve = 64 * 1024;   // Wi-Fi's working room + emu stack + audio ring
+    // Wi-Fi itself (~21KB measured, begin_radio) + its working room (it
+    // stalls with ESP_ERR_ESPNOW_NO_MEM below ~25KB free) + headroom
+    static constexpr size_t kLinkReserve = 88 * 1024;
 #endif
     static constexpr size_t kSkipOnBytes  = kMono * 2 * 3;   // < ~3 frames buffered
     static constexpr size_t kSkipOffBytes = kMono * 2 * 8;   // > ~8 frames buffered
@@ -648,6 +660,104 @@ class GbScene : public Scene {
       perf_t0_ = now;
       perf_frames_ = perf_skipped_ = perf_emu_us_ = perf_skip_us_ = 0;
     }
+
+#ifdef GB_LINK
+    /* ---- in-game menu: the link cable (both volume buttons) ----
+     *
+     * Runs on the emulator task, so the game is paused while it shows (the
+     * menus' cursor sound is the audio source meanwhile). Drawn straight on the
+     * panel once the display task is idle; the next frame paints over it. */
+
+    uint32_t menu_gen_{0};
+
+    static uint8_t link_mark() {
+      switch (link::status()) {
+        case link::Status::Connected: return 2;
+        case link::Status::Searching: return 1;
+        default: return 0;
+      }
+    }
+
+    static constexpr int kMenuW = 220, kMenuH = 124;
+    static constexpr int kMenuX = OFFX + (OUTW - kMenuW) / 2;
+    static constexpr int kMenuY = OFFY + (OUTH - kMenuH) / 2;
+    static constexpr uint16_t kMenuBg = TFT_NAVY;
+
+    void menu_text(int row_y, const char* text, uint16_t color, int datum = ML_DATUM) {
+      TFT_eSPI& s = *screen_;
+      s.fillRect(kMenuX + 2, row_y - 9, kMenuW - 4, 18, kMenuBg);
+      s.setTextDatum(datum);
+      s.setTextColor(color, kMenuBg);
+      s.drawString(text, datum == MC_DATUM ? kMenuX + kMenuW / 2 : kMenuX + 14, row_y, 2);
+    }
+
+    void run_menu() {
+      menu_gen_ = audio_->menu_generation();
+      ui::MenuSound::get().attach(*audio_);   // the cursor sound; the game's is paused
+      pusher_.wait_idle();
+      TFT_eSPI& s = *screen_;
+      s.fillRect(kMenuX, kMenuY, kMenuW, kMenuH, kMenuBg);
+      s.drawRect(kMenuX, kMenuY, kMenuW, kMenuH, TFT_WHITE);
+      menu_text(kMenuY + 14, "LINK CABLE", TFT_YELLOW, MC_DATUM);
+      s.setTextDatum(MC_DATUM);
+      s.setTextColor(TFT_LIGHTGREY, kMenuBg);
+      s.drawString("A: SELECT   B: BACK", kMenuX + kMenuW / 2, kMenuY + kMenuH - 10, 1);
+
+      int sel = 0;            // 0: the cable, 1: back to the game
+      bool failed = false;    // Wi-Fi didn't start
+      int shown_sel = -1;
+      link::Status shown_st = link::Status::Off;
+      char shown_status[40] = "?";
+      input::ButtonState prev = buttons_->get();
+      for (;;) {
+        input::ButtonState b = buttons_->get();
+        bool close = false;
+        if (b.UP && !prev.UP && sel > 0) { sel--; ui::MenuSound::get().cursor(); }
+        if (b.DOWN && !prev.DOWN && sel < 1) { sel++; ui::MenuSound::get().cursor(); }
+        if (b.A && !prev.A) {
+          if (sel == 1) close = true;
+          else if (link::status() == link::Status::Off) failed = !link::begin_radio();
+          else { link::end_radio(); failed = false; }
+        }
+        if (b.B && !prev.B) close = true;
+        if (audio_->menu_generation() != menu_gen_) { menu_gen_ = audio_->menu_generation(); close = true; }
+        prev = b;
+        if (close) break;
+        link::tick();   // HELLO, so the other side finds us while we wait here
+
+        link::Status ls = link::status();
+        if (sel != shown_sel || ls != shown_st) {
+          char row[32];
+          snprintf(row, sizeof(row), "%s CABLE:  %s", sel == 0 ? ">" : " ", ls == link::Status::Off ? "OUT" : "IN");
+          menu_text(kMenuY + 40, row, TFT_WHITE);
+          menu_text(kMenuY + 62, sel == 1 ? "> BACK TO GAME" : "  BACK TO GAME", TFT_WHITE);
+          shown_sel = sel;
+          shown_st = ls;
+        }
+        char status[40];
+        uint16_t color = TFT_LIGHTGREY;
+        if (failed) { snprintf(status, sizeof(status), "WI-FI FAILED"); color = TFT_RED; }
+        else if (ls == link::Status::Off) snprintf(status, sizeof(status), "NOT CONNECTED");
+        else if (ls == link::Status::Searching) snprintf(status, sizeof(status), "SEARCHING...");
+        else {
+          const char* peer = link::peer_title();
+          snprintf(status, sizeof(status), "PEER: %s", peer[0] ? peer : "?");
+          color = TFT_GREEN;
+        }
+        if (strcmp(status, shown_status) != 0) {
+          menu_text(kMenuY + 88, status, color);
+          strcpy(shown_status, status);
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+      // don't hand the game the press that closed the menu
+      for (input::ButtonState b = buttons_->get(); b.A || b.B; b = buttons_->get()) vTaskDelay(pdMS_TO_TICKS(10));
+      btn_cache_ = buttons_->get();
+      btn_last_ms_ = millis();
+      gb_->direct.frame_skip = false;   // paint over the menu with the next frame
+      audio_->set_source(&audio_fill, this);
+    }
+#endif
 
     uint32_t yield_ctr_{0};
     input::ButtonState btn_cache_{};

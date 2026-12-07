@@ -125,10 +125,7 @@ static void fx_readRegisterSpaceForUse(void)
    GSU.pfPlot = fx_apfPlotTable[GSU.vMode];
    GSU.pfRpix = fx_apfPlotTable[GSU.vMode + 5];
 
-   fx_apfOpcodeTable[0x04c] = GSU.pfPlot;
-   fx_apfOpcodeTable[0x14c] = GSU.pfRpix;
-   fx_apfOpcodeTable[0x24c] = GSU.pfPlot;
-   fx_apfOpcodeTable[0x34c] = GSU.pfRpix;
+   /* (PLOT/RPIX in fx_apfOpcodeTable call these: the table is const) */
 
    if(GSU.vMode != GSU.vPrevMode || GSU.vPrevScreenHeight != GSU.vScreenHeight || GSU.vSCBRDirty)
       fx_computeScreenPointers();

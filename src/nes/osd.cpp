@@ -52,11 +52,13 @@ static inline uint16_t rgb_to_565(uint8_t r, uint8_t g, uint8_t b) {
 
 static void show_magic() {}   // DSN intro splash removed (dropped turning.h)
 
-static int16_t mono_buffer[2048];
+// yomogame: allocated when the NES first runs (osd_init), not static: the
+// internal RAM is the other emulators' while NES isn't running.
+static int16_t* mono_buffer;
 static void (*emulator_audio_callback)(void *buffer, int length) = NULL;
  
 static uint16_t myPalette565[256];
-static uint16_t myPalette565_swapped[256];
+static uint16_t* myPalette565_swapped;   // (as mono_buffer)
 static bitmap_t *game_bitmap = NULL;
 static bool video_ready = false;
 static uint16_t *frame_buffer = NULL;  
@@ -464,8 +466,16 @@ extern "C" void osd_shutdownvideo() {}
 
 extern "C" void osd_setscreen(int x, int y, int width, int height) {}
 
+static bool osd_alloc_buffers() {
+  if (!mono_buffer)
+    mono_buffer = (int16_t*)heap_caps_calloc(2048, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!myPalette565_swapped)
+    myPalette565_swapped = (uint16_t*)heap_caps_calloc(256, sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return mono_buffer && myPalette565_swapped;
+}
+
 extern "C" void osd_setpalette(rgb_t *pal) {
-  if (!pal) return;
+  if (!pal || !osd_alloc_buffers()) return;
   for (int i = 0; i < 256; i++) {
     uint16_t c = rgb_to_565(pal[i].r, pal[i].g, pal[i].b);
     myPalette565[i] = c;
@@ -492,6 +502,7 @@ extern "C" void osd_getinput(void) {
 
 extern "C" int osd_init() {
   Serial.println("[OSD] Initializing...");
+  if (!osd_alloc_buffers()) { Serial.println("[OSD] out of memory"); return -1; }
   Serial.printf("[OSD] Heap=%u, SPIRAM=%u\n", esp_get_free_heap_size(), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   
   Serial.println("[OSD] Initializing joypad...");

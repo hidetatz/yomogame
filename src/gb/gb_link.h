@@ -1,7 +1,11 @@
 #pragma once
 
-// Game Boy link cable over ESP-NOW, between two yomogames (prototype, built
-// with -D GB_LINK: platformio.ini env:v2-gb-link).
+// Game Boy link cable over ESP-NOW, between two yomogames (-D GB_LINK).
+//
+// The cable is plugged in from the in-game menu (both volume buttons, see
+// GbScene::run_menu): begin_radio() starts Wi-Fi, end_radio() stops it
+// again, so it costs no power or RAM until then. With the radio off the
+// game sees an unplugged cable: a master reads 0xFF, a slave waits.
 //
 // A link transfer is one byte each way, clocked by one side (the master: SC
 // = 0x81) while the other waits on the external clock (SC = 0x80). Here:
@@ -45,9 +49,9 @@
 // both give up after kBusyGiveUpUs and read 0xFF, as two masters on a cable
 // read nothing from each other.
 //
-// Pairing: each side broadcasts HELLO twice a second and takes the first
-// other yomogame it hears as its peer (until that one is silent for
-// kPeerTimeoutMs). XFER/REPLY go unicast to the peer, so the radio
+// Pairing: each side broadcasts HELLO (with its game's title) twice a second
+// and takes the first other yomogame it hears as its peer (until that one is
+// silent for kPeerTimeoutMs). XFER/REPLY go unicast to the peer, so the radio
 // acknowledges and retries them (broadcasts lose ~1%).
 
 #include <Arduino.h>
@@ -76,10 +80,11 @@ struct Packet {
   // before this one. The slave checks them against its own (stream check).
   uint32_t done_n;
   uint32_t done_hash;
-  uint32_t epoch;   // the sender's random number for this boot: seqs compare within one
+  uint32_t epoch;   // the sender's random number for this radio start: seqs compare within one
+  char title[16];   // HELLO: the sender's game (cartridge header title)
 };
 
-static constexpr uint8_t kVersion = 4;
+static constexpr uint8_t kVersion = 5;
 static constexpr uint32_t kResendUs = 8000;
 static constexpr uint32_t kBusyRetryUs = 1000;
 // longer than a frame: the slave's emulator may sleep most of one before
@@ -95,7 +100,10 @@ static const uint8_t kBroadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
 struct State {
   struct gb_s* gb = nullptr;
-  bool up = false;
+  volatile bool up = false;
+  bool event_loop = false;
+  char title[16] = {};                 // ours, sent in HELLO
+  char peer_title[17] = {};            // the peer's, from its HELLO
 
   uint8_t peer[6] = {};
   volatile bool has_peer = false;
@@ -146,7 +154,7 @@ struct State {
 static State st;
 
 static bool peer_alive() {
-  return st.has_peer && (millis() - st.peer_seen_ms) < kPeerTimeoutMs;
+  return st.up && st.has_peer && (millis() - st.peer_seen_ms) < kPeerTimeoutMs;
 }
 
 static inline uint32_t pair_hash(uint32_t h, uint8_t master_out, uint8_t master_in) {
@@ -154,7 +162,8 @@ static inline uint32_t pair_hash(uint32_t h, uint8_t master_out, uint8_t master_
 }
 
 static void send(const uint8_t* mac, uint8_t type, uint32_t seq, uint8_t data) {
-  Packet p{{'Y', 'G'}, kVersion, type, seq, data, {}, st.m_n, st.m_hash, st.epoch};
+  Packet p{{'Y', 'G'}, kVersion, type, seq, data, {}, st.m_n, st.m_hash, st.epoch, {}};
+  if (type == kHello) memcpy(p.title, st.title, sizeof(p.title));
   if (esp_now_send(mac, (const uint8_t*)&p, sizeof(p)) != ESP_OK) st.send_err++;
 }
 
@@ -183,7 +192,7 @@ static void set_peer(const uint8_t* mac) {
 
 // Wi-Fi task.
 static void on_recv(const uint8_t* mac, const uint8_t* data, int len) {
-  if (len != (int)sizeof(Packet)) return;
+  if (!st.up || len != (int)sizeof(Packet)) return;
   Packet p;
   memcpy(&p, data, sizeof(p));
   if (p.magic[0] != 'Y' || p.magic[1] != 'G' || p.version != kVersion) return;
@@ -195,6 +204,12 @@ static void on_recv(const uint8_t* mac, const uint8_t* data, int len) {
     set_peer(mac);
   }
   st.peer_seen_ms = millis();
+  if (p.type == kHello) {
+    int n = 0;
+    for (; n < 16 && p.title[n]; n++) st.peer_title[n] = (p.title[n] >= 32 && p.title[n] < 127) ? p.title[n] : ' ';
+    while (n > 0 && st.peer_title[n - 1] == ' ') n--;
+    st.peer_title[n] = '\0';
+  }
 #ifdef GB_LINK_DROP
   if (p.type != kHello && drop_it()) return;
 #endif
@@ -332,14 +347,20 @@ static enum gb_serial_rx_ret_e serial_rx(struct gb_s*, uint8_t* in) {
   return GB_SERIAL_RX_SUCCESS;
 }
 
-// Before the scene takes internal RAM. Wi-Fi is brought up directly with
-// ESP-IDF, not Arduino's WiFi.mode(): that also starts the TCP/IP stack and
-// its network interfaces, which ESP-NOW doesn't use, and sizes the receive
-// buffers for a network connection (4 static + 32 dynamic). A byte at a
-// time needs few: the internal RAM goes to the emulator instead.
+// Starts Wi-Fi and ESP-NOW (the cable goes in). Wi-Fi is brought up directly
+// with ESP-IDF, not Arduino's WiFi.mode(): that also starts the TCP/IP stack
+// and its network interfaces, which ESP-NOW doesn't use, and sizes the
+// receive buffers for a network connection (4 static + 32 dynamic). A byte
+// at a time needs few: ~21KB of internal RAM in all, which the GB scene
+// keeps free for it (GbScene::kLinkReserve).
 inline bool begin_radio() {
-  esp_err_t e = esp_event_loop_create_default();   // Wi-Fi posts its events there
-  if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) { Serial.printf("[gblink] event loop: %s\n", esp_err_to_name(e)); return false; }
+  if (st.up) return true;
+  esp_err_t e;
+  if (!st.event_loop) {
+    e = esp_event_loop_create_default();   // Wi-Fi posts its events there
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) { Serial.printf("[gblink] event loop: %s\n", esp_err_to_name(e)); return false; }
+    st.event_loop = true;
+  }
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   cfg.static_rx_buf_num = 2;
   cfg.dynamic_rx_buf_num = 8;
@@ -353,28 +374,70 @@ inline bool begin_radio() {
   if ((e = esp_wifi_init(&cfg)) != ESP_OK) { Serial.printf("[gblink] wifi init: %s\n", esp_err_to_name(e)); return false; }
   esp_wifi_set_storage(WIFI_STORAGE_RAM);
   esp_wifi_set_mode(WIFI_MODE_STA);
-  if ((e = esp_wifi_start()) != ESP_OK) { Serial.printf("[gblink] wifi start: %s\n", esp_err_to_name(e)); return false; }
+  if ((e = esp_wifi_start()) != ESP_OK) {
+    Serial.printf("[gblink] wifi start: %s\n", esp_err_to_name(e));
+    esp_wifi_deinit();
+    return false;
+  }
   esp_wifi_set_ps(WIFI_PS_NONE);   // modem sleep would hold received packets until a beacon interval
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
-  if (esp_now_init() != ESP_OK) { Serial.println("[gblink] esp_now_init failed"); return false; }
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[gblink] esp_now_init failed");
+    esp_wifi_stop();
+    esp_wifi_deinit();
+    return false;
+  }
   esp_now_register_recv_cb(on_recv);
   esp_now_register_send_cb(on_sent);
   esp_now_peer_info_t info{};
   memcpy(info.peer_addr, kBroadcast, 6);
   info.ifidx = WIFI_IF_STA;
   esp_now_add_peer(&info);
+  // a fresh start: no peer yet, and a sequence the other side hasn't seen
+  st.has_peer = false;
+  st.peer_title[0] = '\0';
   st.seq = esp_random();
-  st.epoch = esp_random() | 1;   // a restarted side starts a sequence the other hasn't seen
+  st.epoch = esp_random() | 1;
+  st.m_n = st.s_n = 0;
+  st.m_hash = st.s_hash = 2166136261u;
+  st.hello_ms = millis() - kHelloMs;   // say HELLO at once
   st.up = true;
   uint8_t mac[6];
   esp_wifi_get_mac(WIFI_IF_STA, mac);
-  Serial.printf("[gblink] up, mac %02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  Serial.printf("[gblink] up, mac %02X:%02X:%02X:%02X:%02X:%02X, internal free %u (largest %u)\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   return true;
 }
 
-// Once the core is initialised: route its serial port through the link.
-inline void attach(struct gb_s* gb) {
+// Stops Wi-Fi (the cable comes out) and gives its RAM back. From the
+// emulator task, between frames: no transfer of ours is in flight.
+inline void end_radio() {
   if (!st.up) return;
+  st.up = false;   // on_recv ignores what still comes in
+  esp_now_deinit();
+  esp_wifi_stop();
+  esp_wifi_deinit();
+  st.has_peer = false;
+  st.peer_title[0] = '\0';
+  Serial.printf("[gblink] down, internal free %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+}
+
+enum class Status { Off, Searching, Connected };
+
+inline Status status() {
+  if (!st.up) return Status::Off;
+  return peer_alive() ? Status::Connected : Status::Searching;
+}
+
+// The peer's game, as its HELLO gave it ("" if none yet).
+inline const char* peer_title() { return st.peer_title; }
+
+// Once the core is initialised: route its serial port through the link.
+// title: the cartridge header's, sent to the other side in HELLO.
+inline void attach(struct gb_s* gb, const char* title) {
+  memset(st.title, 0, sizeof(st.title));
+  strncpy(st.title, title, sizeof(st.title));
   st.gb = gb;
   gb_init_serial(gb, &serial_tx, &serial_rx);
   gb->serial_ext.enabled = true;

@@ -52,6 +52,15 @@ class FramePusher {
       return true;
     }
 
+    // Optional: a small "LINK" mark under the battery badge, from fn's
+    // answer each frame: 0 none, 1 searching (grey), 2 connected (green).
+    void set_link_mark(uint8_t (*fn)()) { link_fn_ = fn; }
+
+    // Waits until the display task has finished the last push: then the
+    // calling task may draw on the panel itself (an in-game menu), as long
+    // as it calls present() only once it is done.
+    void wait_idle() { while (busy_) vTaskDelay(1); }
+
     // The buffer to render the next frame into (src_w x src_h).
     uint16_t* back() { return buf_[emu_idx_]; }
 
@@ -81,6 +90,20 @@ class FramePusher {
     volatile bool busy_{false};
     SemaphoreHandle_t sem_{nullptr};
     TaskHandle_t task_{nullptr};
+    uint8_t (*link_fn_)(){nullptr};
+    uint8_t link_shown_{0};
+
+    void draw_link_mark() {
+      uint8_t s = link_fn_();
+      if (s == link_shown_) return;
+      link_shown_ = s;
+      const int y = kGameBatteryY + 28;   // under the battery badge (22px high)
+      screen_->fillRect(kGameBatteryX, y, 32, 10, TFT_BLACK);
+      if (!s) return;
+      screen_->setTextDatum(TC_DATUM);
+      screen_->setTextColor(s == 2 ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+      screen_->drawString("LINK", kGameBatteryX + 16, y + 1, 1);
+    }
 
     static void trampoline(void* p) { static_cast<FramePusher*>(p)->loop(); }
 
@@ -106,6 +129,7 @@ class FramePusher {
 
         if (overlay_) overlay_->tick(*screen_, TFT_BLACK);
         if (power_) push_game_battery(battery_, *screen_, power_->status());
+        if (link_fn_) draw_link_mark();
         busy_ = false;
       }
     }

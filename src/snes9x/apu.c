@@ -14,22 +14,13 @@ extern const int32_t NoiseFreq[32];
 
 S9X_COLD_INIT bool S9xInitAPU()
 {
-   /* IAPU.RAM in SRAM. spc700.c (the SPC700 interpreter) is also in
-    * SRAM via .time_critical placement — pairing fast code with fast
-    * IRAM keeps the audio CPU inner loop entirely off PSRAM. The 64 KB
-    * cost is the heap's biggest single allocation but it fits easily
-    * since all other emulator buffers (Memory.RAM, Memory.Map, VRAM,
-    * SRAM, FillRAM, TileCache, ...) live in PSRAM. */
-   IAPU.RAM = (uint8_t*) port_alloc_sram(0x10000);
-
-   if (!IAPU.RAM)
-   {
-      /* PSRAM fallback keeps the game bootable if the SRAM heap ever
-       * gets this tight; the SPC700 inner loop takes the PSRAM hit.
-       * port_alloc_free discriminates by address, so no bookkeeping. */
-      IAPU.RAM = (uint8_t*) port_alloc_psram(0x10000);
-      printf("IAPU.RAM (64 KB) in PSRAM (SRAM heap full)\n");
-   }
+   /* yomogame: IAPU.RAM in PSRAM. The SPC700 touches little of it per
+    * frame (its code and direct page stay in the data cache), so it
+    * costs nothing measurable there (Super Mario World: spc700 0.4 ms/frame
+    * either way), while its 64 KB of internal RAM holds the memory map,
+    * the render strips and LocalState instead, which are hit far harder
+    * (render 14.0 -> 10.4 ms per drawn frame with Wi-Fi in the image). */
+   IAPU.RAM = (uint8_t*) port_alloc_psram(0x10000);
 
    if (!IAPU.RAM)
    {

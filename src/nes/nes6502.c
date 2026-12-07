@@ -1019,7 +1019,10 @@
 static nes6502_context cpu;
 static int remaining_cycles = 0; 
 static uint8 *ram = NULL, *stack = NULL;
-static uint8 null_page[NES6502_BANKSIZE];
+/* yomogame: allocated when the NES first runs, not static: the internal RAM
+ * is the other emulators' while NES isn't running (SNES needs all it can get). */
+#include <esp_heap_caps.h>
+static uint8 *null_page;
  
 #define ZP_READBYTE(addr) ram[(addr)]
 #define ZP_WRITEBYTE(addr, value) ram[(addr)] = (uint8)(value)
@@ -1123,6 +1126,9 @@ void nes6502_setcontext(nes6502_context *context)
    ASSERT(context);
 
    cpu = *context;
+
+   if (NULL == null_page)
+      null_page = heap_caps_calloc(1, NES6502_BANKSIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
  
    for (loop = 0; loop < NES6502_NUMBANKS; loop++)
    {

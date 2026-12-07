@@ -315,7 +315,7 @@ typedef struct
     (*fx_apfOpcodeTable[(GSU.vStatusReg & 0x300) | vOpcode])(); \
 }
 
-extern void (*fx_apfOpcodeTable[])(void);
+extern void (*const fx_apfOpcodeTable[])(void);
 extern void (*fx_apfPlotTable[])(void);
 
 uint32_t fx_run(uint32_t nInstructions);
