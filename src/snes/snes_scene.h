@@ -28,6 +28,8 @@
 #include "../nes/hw_config.h"
 #include "snescore.h"
 #include "../link_test.h"
+#include <freertos/stream_buffer.h>
+#include "snes_link.h"
 
 // Log output that never waits. The USB serial port counts as connected
 // whenever the cable is in, even with no program reading it; then a write
@@ -65,10 +67,13 @@ extern "C" void snes_log(const char* line) { snes_write(line, strlen(line)); }
 // kSnesReserve of internal RAM is always left over: SD writes (.srm saves)
 // and the drivers need it after the core is up (the scene's task stacks are
 // taken before the core: SnesScene::task_mem_alloc).
+// It is 52KB: two-player can start Wi-Fi at any time (snes_link.h), which
+// takes ~21KB and needs ~25KB more free to work. (With 6KB, Panel de Pon
+// left 27KB: Wi-Fi didn't start, ESP_ERR_NO_MEM.)
 #if defined(LINK_TEST) && defined(LINK_RESERVE_KB)
 static constexpr size_t kSnesReserve = LINK_RESERVE_KB * 1024;   // Wi-Fi's working memory
 #else
-static constexpr size_t kSnesReserve = 6 * 1024;
+static constexpr size_t kSnesReserve = 52 * 1024;
 #endif
 
 extern "C" void* snes_alloc_fast(size_t n) {
@@ -309,6 +314,9 @@ class SnesScene : public Scene {
 #ifdef LINK_TEST
       link_test::begin(snes_logf);   // Wi-Fi takes its internal RAM before the core
 #endif
+      // two-player pairs only with the same ROM
+      rom_hash_ = 2166136261u;
+      for (size_t i = 0; i + 4 <= len; i += 4) rom_hash_ = (rom_hash_ ^ *(const uint32_t*)(rom + i)) * 16777619u;
       if (!lcd_alloc()) { show_error(s, "NO DISPLAY MEMORY"); return; }
       // The tasks' stacks too, before the core takes what is left: made
       // after it, a stack could find no block big enough in fragmented
@@ -326,7 +334,18 @@ class SnesScene : public Scene {
       check_heap("after sram");
       int sram_size;
       if (snescore_sram(&sram_size)) sram_copy_ = (uint8_t*)heap_caps_malloc(sram_size, MALLOC_CAP_SPIRAM);
+      // two-player: the sound ring (mixed by the emulation while in a
+      // session) and the save as it was when the host sent it
+      {
+        uint8_t* mem = (uint8_t*)heap_caps_malloc(kRingBytes + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        ring_ = mem ? xStreamBufferCreateStatic(kRingBytes, 1, mem, &ring_ctl_) : nullptr;
+        if (sram_size) sram_sent_ = (uint8_t*)heap_caps_malloc(sram_size, MALLOC_CAP_SPIRAM);
+        if (!ring_ || (sram_size && !sram_sent_)) { show_error(s, "OUT OF MEMORY"); return; }
+      }
       log_heap("after core");
+#ifdef SNES_2P
+      want_2p_ = true;   // development: two-player on from the start
+#endif
 
       s.fillScreen(TFT_BLACK);
       vol_seq_ = audio_->volume_generation();   // the bar shows on changes from here
@@ -350,11 +369,255 @@ class SnesScene : public Scene {
       log_heap("running");
     }
 
+    /* ---- two-player (snes_link.h) ----
+     *
+     * Turned on from the menu on both devices running the same game. Once
+     * they have found each other, the host's save goes across, both reset
+     * the game with it and run in lockstep: from then on the game's state
+     * must follow from the two controllers alone, so nothing else may touch
+     * it. The sound is mixed on the emulation task at each frame's end (the
+     * mixer updates DSP registers the sound CPU reads, ENDX/ENVX/OUTX; mixed
+     * by the audio task in real time, they would differ between the two
+     * devices), and both draw the same frames, as the host decides (drawing
+     * sets the sprite range/time-over flags the CPU can read).
+     *
+     * The host saves to its own .srm as usual. The guest never does while
+     * the host's save is in its cart RAM: when the session ends, its game
+     * starts over from power-on with its own save again. */
+    StreamBufferHandle_t ring_{nullptr};
+    StaticStreamBuffer_t ring_ctl_;
+    static constexpr size_t kRingBytes = 8192;   // ~185ms of 22050Hz mono
+    int16_t mix_buf_[400];
+    uint32_t mix_acc_{0};
+    int plan_skipped_{1};                        // host: frames planned undrawn in a row
+    static constexpr uint16_t kDrawBit = 1 << 15;   // in the host's pad: draw this frame
+    uint32_t rom_hash_{0};
+    uint8_t* sram_sent_{nullptr};                // host: the save as sent
+    volatile bool mix_on_emu_{false};            // audio: from the ring, not the mixer
+    volatile bool save_ok_{true};                // the save task may write the .srm
+    bool in_session_{false};
+    bool want_2p_{false};
+    uint32_t sframe_{0};                         // the session's frame
+    uint32_t submitted_{UINT32_MAX};             // the session frame whose buttons went out
+    uint32_t menu_gen_{0};
+
+    // Emulation task, after each session frame: this frame's share of the
+    // sound (22050Hz at 60.099 frames/s: 366 or 367 samples), into the ring.
+    void mix_frame_2p() {
+      mix_acc_ += kOutRate * 1000;
+      int n = mix_acc_ / 60099;
+      mix_acc_ -= n * 60099;
+      snescore_mix_mono(mix_buf_, n);
+      xStreamBufferSend(ring_, mix_buf_, n * sizeof(int16_t), 0);   // full (we ran ahead): dropped
+    }
+
+    // Emulation task, while two-player is on and no session runs: once
+    // paired, the host sends its save; once it is across, the session
+    // begins. True when it did.
+    bool step_2p() {
+      using namespace snes_link;
+      snes_link::tick();
+      if (!paired()) return false;
+      if (host()) {
+        if (phase() == Phase::Searching) {
+          int size;
+          uint8_t* ram = snescore_sram(&size);
+          if (size) memcpy(sram_sent_, ram, size);
+          sync_begin(sram_sent_, size);
+        }
+        if (!sync_step()) return false;
+      } else if (!sync_received()) {
+        return false;
+      }
+      begin_session();
+      return true;
+    }
+
+    void begin_session() {
+      mix_on_emu_ = true;
+      vTaskDelay(pdMS_TO_TICKS(30));   // let a mix the audio task has begun finish
+      int size;
+      uint8_t* ram = snescore_sram(&size);
+      if (snes_link::host()) {
+        if (size) memcpy(ram, sram_sent_, size);
+      } else {
+        save_ok_ = false;
+        if (size) memcpy(ram, snes_link::rx_data(), (uint32_t)size < snes_link::rx_size() ? size : snes_link::rx_size());
+      }
+      snescore_reset();
+      xStreamBufferReset(ring_);
+      mix_acc_ = 0;
+      plan_skipped_ = 1;
+      sframe_ = 0;
+      submitted_ = UINT32_MAX;
+      snes_link::session_begin();
+      in_session_ = true;
+      // the game starts over on both: say so (the other side waits meanwhile)
+      char msg[32];
+      snprintf(msg, sizeof(msg), "YOU ARE PLAYER %d", snes_link::host() ? 1 : 2);
+      notice(msg, TFT_GREEN, "THE GAME STARTS OVER");
+      for (int i = 0; i < 75; i++) { snes_link::tick(); vTaskDelay(pdMS_TO_TICKS(20)); }
+    }
+
+    // lost: the other side left (rather than us turning it off).
+    void end_session(bool lost) {
+      bool was_host = snes_link::host();
+      snes_link::end();
+      in_session_ = false;
+      if (!was_host) {   // our own cartridge again: its save, from power-on
+        load_sram();
+        snescore_reset();
+        save_ok_ = true;
+      }
+      mix_on_emu_ = false;
+      snes_logf("[snes2p] session over (%s)\n", lost ? "the other side left" : "turned off");
+      if (lost) {
+        notice(was_host ? "PLAYER 2 LEFT" : "PLAYER 1 LEFT", TFT_YELLOW);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+      }
+    }
+
+    // A box over the picture: the latest frame with the box drawn on it,
+    // sent as a frame of its own (the LCD is the display task's).
+    static constexpr int kBoxW = 224, kBoxH = 120;
+    TFT_eSprite* box_{nullptr};
+    uint16_t* over_base_{nullptr};
+    uint16_t* over_frame_{nullptr};
+    int over_h_{224};
+
+    // Snapshot of the picture to draw over: once per menu or notice.
+    bool overlay_begin() {
+      if (!box_) {
+        box_ = new TFT_eSprite(screen_);
+        if (!box_->createSprite(kBoxW, kBoxH)) { delete box_; box_ = nullptr; return false; }
+      }
+      size_t bytes = (size_t)kW * SNESCORE_H * 2;
+      if (!over_base_) over_base_ = (uint16_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!over_frame_) over_frame_ = (uint16_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!over_base_ || !over_frame_) return false;
+      over_h_ = snescore_frame(over_base_);
+      return true;
+    }
+
+    // The box (drawn in box_) over the snapshot, to the panel.
+    void overlay_show() {
+      memcpy(over_frame_, over_base_, (size_t)kW * over_h_ * 2);
+      const uint16_t* px = (const uint16_t*)box_->getPointer();   // big-endian
+      int x0 = (kW - kBoxW) / 2, y0 = (over_h_ - kBoxH) / 2;
+      for (int y = 0; y < kBoxH; y++) {
+        uint16_t* dst = over_frame_ + (y0 + y) * kW + x0;
+        for (int x = 0; x < kBoxW; x++) { uint16_t v = px[y * kBoxW + x]; dst[x] = (uint16_t)((v << 8) | (v >> 8)); }
+      }
+      while (disp_busy_) vTaskDelay(1);
+      disp_src_ = over_frame_;
+      disp_h_ = over_h_;
+      disp_busy_ = true;
+      xTaskNotifyGive(disp_task_);
+    }
+
+    void box_frame(const char* title) {
+      TFT_eSprite& b = *box_;
+      b.fillSprite(TFT_NAVY);
+      b.drawRect(0, 0, kBoxW, kBoxH, TFT_WHITE);
+      b.setTextDatum(MC_DATUM);
+      b.setTextColor(TFT_YELLOW, TFT_NAVY);
+      b.drawString(title, kBoxW / 2, 14, 2);
+    }
+
+    // A one-line message in a box (left, waiting for the other side).
+    void notice(const char* msg, uint16_t color, const char* sub = nullptr) {
+      if (!overlay_begin()) return;
+      box_frame("2 PLAYER");
+      box_->setTextDatum(MC_DATUM);
+      box_->setTextColor(color, TFT_NAVY);
+      box_->drawString(msg, kBoxW / 2, kBoxH / 2 + (sub ? -4 : 6), 2);
+      if (sub) {
+        box_->setTextColor(TFT_LIGHTGREY, TFT_NAVY);
+        box_->drawString(sub, kBoxW / 2, kBoxH / 2 + 20, 2);
+      }
+      overlay_show();
+    }
+
+    // The in-game menu (both volume buttons): two-player on and off. The
+    // game is paused while it shows (in a session, the other side waits).
+    void run_menu() {
+      using namespace snes_link;
+      menu_gen_ = audio_->menu_generation();
+      if (!overlay_begin()) return;
+      int size;
+      snescore_sram(&size);
+      int sel = 0;            // 0: two-player, 1: back to the game
+      bool failed = false;    // Wi-Fi didn't start
+      char shown[96] = "";
+      input::ButtonState prev = buttons_->get();
+      for (;;) {
+        input::ButtonState b = buttons_->get();
+        bool close = false;
+        if (b.UP && !prev.UP && sel > 0) sel--;
+        if (b.DOWN && !prev.DOWN && sel < 1) sel++;
+        if (b.A && !prev.A) {
+          if (sel == 1) close = true;
+          else if (phase() == Phase::Off) failed = !snes_link::begin(rom_hash_, roms_[selected_], size);
+          else if (in_session_) end_session(false);
+          else snes_link::end();
+        }
+        if (b.B && !prev.B) close = true;
+        if (audio_->menu_generation() != menu_gen_) { menu_gen_ = audio_->menu_generation(); close = true; }
+        prev = b;
+        if (close) break;
+        if (in_session_) {
+          snes_link::tick();   // the other side waits for us meanwhile: tell it we're here
+          if (peer_gone()) end_session(true);
+        } else if (phase() != Phase::Off && step_2p()) {
+          break;   // the session begins: on with the game
+        }
+
+        Phase ph = phase();
+        const char* status;
+        char buf[40];
+        uint16_t color = TFT_LIGHTGREY;
+        if (failed) { status = "WI-FI FAILED"; color = TFT_RED; }
+        else if (in_session_) { snprintf(buf, sizeof(buf), "YOU ARE PLAYER %d", host() ? 1 : 2); status = buf; color = TFT_GREEN; }
+        else if (ph == Phase::Off) status = "OFF";
+        else if (ph == Phase::Sync) {
+          snprintf(buf, sizeof(buf), "%s SAVE %d%%", host() ? "SENDING" : "GETTING", (int)(sync_progress() * 100));
+          status = buf;
+        } else if (other_game()) {   // found one, but not in this game
+          status = "SEARCHING... (OTHER GAME NEARBY)";
+          color = TFT_YELLOW;
+        } else status = "SEARCHING...";
+        char key[96];
+        snprintf(key, sizeof(key), "%d|%d|%s", sel, ph != Phase::Off, status);
+        if (strcmp(key, shown) != 0) {
+          strcpy(shown, key);
+          box_frame("2 PLAYER");
+          TFT_eSprite& bx = *box_;
+          bx.setTextDatum(ML_DATUM);
+          bx.setTextColor(TFT_WHITE, TFT_NAVY);
+          char row[32];
+          snprintf(row, sizeof(row), "%s 2 PLAYER:  %s", sel == 0 ? ">" : " ", ph == Phase::Off ? "OFF" : "ON");
+          bx.drawString(row, 14, 40, 2);
+          bx.drawString(sel == 1 ? "> BACK TO GAME" : "  BACK TO GAME", 14, 62, 2);
+          bx.setTextColor(color, TFT_NAVY);
+          bx.drawString(status, 14, 88, 2);
+          bx.setTextDatum(MC_DATUM);
+          bx.setTextColor(TFT_LIGHTGREY, TFT_NAVY);
+          bx.drawString("A: SELECT   B: BACK", kBoxW / 2, kBoxH - 10, 1);
+          overlay_show();
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+      // Closed before a session began: no more searching.
+      if (!in_session_ && phase() != Phase::Off) snes_link::end();
+      // don't hand the game the press that closed the menu
+      for (input::ButtonState b = buttons_->get(); b.A || b.B; b = buttons_->get()) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
     // The scene's tasks, made from memory taken up front (task_mem_alloc):
     // the render helper, display, emulation and save tasks. Stack sizes
     // (bytes) are the dev build's measured use plus margin; the save task
     // writes .srm saves to SD.
-    static constexpr uint32_t kStack[4] = {3072, 2560, 3584, 4096};
+    static constexpr uint32_t kStack[4] = {3072, 2560, 6144, 4096};   // emu: + the menu, the two-player wait
     struct TaskMem { StackType_t* stack; StaticTask_t* tcb; };
     TaskMem task_mem_[4]{};
 
@@ -413,6 +676,7 @@ class SnesScene : public Scene {
       for (int sec = 0;; sec++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         uint32_t c = crc32(ram, size);
+        if (!save_ok_) { sram_seen_ = c; continue; }   // two-player guest: the host's save, not ours
 #ifdef SNES_AUTOSTART
         // development: exercise the save path once (writes what was loaded)
         if (sec == 5) sram_saved_ = ~c, sram_seen_ = c;
@@ -485,21 +749,78 @@ class SnesScene : public Scene {
       int skipped = 1;       // frames not drawn since the last drawn one
       int since_yield = 0;
       for (;;) {
-        uint32_t t0 = micros();
-        snescore_set_pad(read_pad());
-#ifdef LINK_TEST
-        link_test::frame();
-#endif
+        // the menu (both volume buttons), and two-player on by itself in
+        // development builds (SNES_2P: no one opens the menu)
+        if (audio_->menu_generation() != menu_gen_) { run_menu(); next = micros(); }
+        if (want_2p_) {
+          want_2p_ = false;
+          int size;
+          snescore_sram(&size);
+          snes_link::begin(rom_hash_, roms_[selected_], size);
+        }
+        if (!in_session_ && snes_link::phase() != snes_link::Phase::Off) step_2p();
 
-        // Every other frame is drawn (30fps); while running late, only after
-        // kMaxSkip skipped ones. Only with an output frame free (the display
-        // holds one, one may be waiting for it).
-        int32_t late = (int32_t)(t0 - next);
-        bool draw = skipped >= 1 && (late < (int32_t)kFrameUs || skipped >= kMaxSkip);
-        draw = draw && snescore_render_idle();
+        uint32_t t0 = micros();
+        uint32_t tw = 0;   // two-player: waiting for the other side's buttons
+        bool draw;
+        if (in_session_) {
+          // The host (player 1) also decides which frames are drawn, with
+          // the single-player rule below, and sends it with its buttons
+          // (kDrawBit): both sides then draw the same frames.
+          if (submitted_ != sframe_) {
+            uint16_t pad = read_pad();
+            if (snes_link::host()) {
+              int32_t late = (int32_t)(t0 - next);
+              bool d = plan_skipped_ >= 1 && (late < (int32_t)kFrameUs || plan_skipped_ >= kMaxSkip);
+              plan_skipped_ = d ? 0 : plan_skipped_ + 1;
+              if (d) pad |= kDrawBit;
+            }
+            snes_link::submit(sframe_, pad);
+            submitted_ = sframe_;
+          }
+          uint16_t p1, p2;
+          bool waiting_shown = false;
+          auto stop = [&](uint32_t waited) {
+            if (audio_->menu_generation() != menu_gen_) return true;   // open it; this frame waits
+            if (waited > 500000 && !waiting_shown) {   // the other side paused (its menu)
+              waiting_shown = true;
+              char msg[32];
+              snprintf(msg, sizeof(msg), "WAITING FOR PLAYER %d...", snes_link::host() ? 2 : 1);
+              notice(msg, TFT_WHITE);
+            }
+            return false;
+          };
+          snes_link::Wait w = snes_link::inputs(sframe_, &p1, &p2, stop);
+          tw = micros() - t0;
+          t0 += tw;
+          next += tw;   // the other side sets the pace: not late by what we waited for it
+          if (w == snes_link::Wait::Stopped) continue;
+          if (w == snes_link::Wait::Gone) { end_session(true); next = micros(); continue; }
+          draw = (p1 & kDrawBit) != 0;   // the host's: player 1
+          snescore_set_pad(p1 & ~kDrawBit);
+          snescore_set_pad2(p2 & ~kDrawBit);
+        } else {
+          snescore_set_pad(read_pad());
+          snescore_set_pad2(0);
+#ifdef LINK_TEST
+          link_test::frame();
+#endif
+          // Every other frame is drawn (30fps); while running late, only after
+          // kMaxSkip skipped ones. Only with an output frame free (the display
+          // holds one, one may be waiting for it).
+          int32_t late = (int32_t)(t0 - next);
+          draw = skipped >= 1 && (late < (int32_t)kFrameUs || skipped >= kMaxSkip);
+          draw = draw && snescore_render_idle();
+        }
         snescore_skip_render(!draw);
         trace("run", run_index_);
         snescore_run_frame();
+        if (in_session_) {
+          mix_frame_2p();
+          if (sframe_ % snes_link::kHashEvery == 0) snes_link::record_hash(sframe_, snescore_state_hash());
+          snes_link::check_hash();
+          sframe_++;
+        }
         run_index_++;
         trace("ran", run_index_);
         skipped = snescore_frame_rendered() ? 0 : skipped + 1;
@@ -535,12 +856,14 @@ class SnesScene : public Scene {
         if (snescore_frame_rendered()) perf_drawn_us_ += t1 - t0;
         perf_[1] += t2 - t1;   // display hand-off
         perf_[2] += t3 - t2;   // waiting for the frame's slot
+        perf_wait_ += tw;
         perf_rendered_ += snescore_frame_rendered();
         log_perf();
       }
     }
 
     uint32_t perf_[3]{};
+    uint32_t perf_wait_{0};   // two-player: waiting for the other side's buttons
     uint32_t perf_rendered_{0};
     uint32_t perf_drawn_us_{0};
 
@@ -563,6 +886,11 @@ class SnesScene : public Scene {
 #ifdef LINK_TEST
       link_test::stats_log(snes_logf);
 #endif
+      if (in_session_) {
+        snes_logf("[snes2p] waiting for the other side %.2f ms/frame\n", perf_wait_ / 1000.0f / n);
+        snes_link::log_stats(snes_logf, (uint32_t)n);
+      }
+      perf_wait_ = 0;
 #ifdef SNES_PROFILE
       {
         float mhz = getCpuFrequencyMhz() * 1000.0f;   // cycles per ms
@@ -602,11 +930,20 @@ class SnesScene : public Scene {
     static constexpr float kGain = 2.0f;
     static constexpr float kLimit = 30000.0f;
     float lim_env_{0.0f};   // peak envelope of the amplified signal
+    int16_t hold_{0};       // two-player: the last sample, for an empty ring
 
     static void audio_fill(void* ctx, int16_t* buf, int frames) {
       SnesScene* self = static_cast<SnesScene*>(ctx);
       if (!self->running_) { memset(buf, 0, frames * sizeof(int16_t)); return; }
-      snescore_mix_mono(buf, frames);
+      if (self->mix_on_emu_) {
+        // two-player: mixed by the emulation (mix_frame_2p); short: hold the last sample
+        size_t got = xStreamBufferReceive(self->ring_, buf, frames * sizeof(int16_t), 0) / sizeof(int16_t);
+        int16_t hold = got ? buf[got - 1] : self->hold_;
+        for (int i = (int)got; i < frames; i++) buf[i] = hold;
+        self->hold_ = hold;
+      } else {
+        snescore_mix_mono(buf, frames);
+      }
       const float release = 0.99977f;   // exp(-1 / (0.2s * 22050Hz))
       float env = self->lim_env_;
       for (int i = 0; i < frames; i++) {

@@ -238,9 +238,9 @@ void S9xDeinitDisplay(void) {}
 
 // ------------------------------------------------------------- input
 
-static uint32_t s_pad;   // snes9x bit layout
+static uint32_t s_pad, s_pad2;   // controllers 1 and 2, snes9x bit layout
 
-uint32_t S9xReadJoypad(int32_t port) { return port == 0 ? s_pad : 0; }
+uint32_t S9xReadJoypad(int32_t port) { return port == 0 ? s_pad : port == 1 ? s_pad2 : 0; }
 bool S9xReadMousePosition(int32_t which, int32_t* x, int32_t* y, uint32_t* buttons) {
   (void)which; (void)x; (void)y; (void)buttons;
   return false;
@@ -252,7 +252,7 @@ bool S9xReadSuperScopePosition(int32_t* x, int32_t* y, uint32_t* buttons) {
 bool JustifierOffscreen(void) { return true; }
 void JustifierButtons(uint32_t* b) { (void)b; }
 
-void snescore_set_pad(uint16_t pad) {
+static uint32_t pad_bits(uint16_t pad) {
   static const uint32_t map[12] = {
     SNES_B_MASK, SNES_Y_MASK, SNES_SELECT_MASK, SNES_START_MASK,
     SNES_UP_MASK, SNES_DOWN_MASK, SNES_LEFT_MASK, SNES_RIGHT_MASK,
@@ -261,7 +261,24 @@ void snescore_set_pad(uint16_t pad) {
   uint32_t v = 0;
   for (int i = 0; i < 12; i++)
     if (pad & (1u << i)) v |= map[i];
-  s_pad = v;
+  return v;
+}
+
+void snescore_set_pad(uint16_t pad) { s_pad = pad_bits(pad); }
+void snescore_set_pad2(uint16_t pad) { s_pad2 = pad_bits(pad); }
+
+// A hash of the emulated machine's state that matters to the game: the
+// work RAM, the sound CPU's RAM and the CPU registers. Two devices running
+// the same game on the same inputs must agree on it (SNES two-player).
+uint32_t snescore_state_hash(void) {
+  uint32_t h = 2166136261u;
+  const uint32_t* p = (const uint32_t*)Memory.RAM;
+  for (int i = 0; i < 0x20000 / 4; i++) h = (h ^ p[i]) * 16777619u;
+  p = (const uint32_t*)IAPU.RAM;
+  for (int i = 0; i < 0x10000 / 4; i++) h = (h ^ p[i]) * 16777619u;
+  const uint8_t* r = (const uint8_t*)&ICPU.Registers;
+  for (size_t i = 0; i < sizeof(ICPU.Registers); i++) h = (h ^ r[i]) * 16777619u;
+  return h;
 }
 
 // ------------------------------------------------------------- core
@@ -314,6 +331,16 @@ static bool load(uint8_t* rom, int len) {
 }
 
 bool snescore_load_owned(uint8_t* rom, int len) { return load(rom, len); }
+
+// Power-on again (two-player sessions start from it on both sides). The cart
+// RAM is left as it is.
+// A, and the low bytes of X and Y, are left as they were by S9xReset (as on
+// the hardware: undefined at power-on); two devices starting a session from
+// different games must agree on them too, so they start at 0.
+void snescore_reset(void) {
+  memset(&ICPU.Registers, 0, sizeof(ICPU.Registers));
+  S9xReset();
+}
 
 void snescore_skip_render(bool skip) { s_skip_next = skip; }
 

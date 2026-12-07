@@ -16,7 +16,8 @@
 //
 // Input script: one "<frame> <buttons>" per line; the buttons are held from
 // that frame until the next line. Buttons: B Y SELECT START UP DOWN LEFT
-// RIGHT A X L R joined by '+', or '-' for none. '#' starts a comment.
+// RIGHT A X L R joined by '+', or '-' for none; a second such word is
+// controller 2's. '#' starts a comment.
 //   60  START
 //   66  -
 //   200 RIGHT+B
@@ -108,7 +109,7 @@ static bool write_png(const char* path, const uint16_t* px, int w, int h) {
 }
 
 // ---------------------------------------------------------------- input
-typedef struct { int frame; uint16_t pad; } InputEvent;
+typedef struct { int frame; uint16_t pad, pad2; } InputEvent;
 static InputEvent* g_events;
 static int g_nevents;
 
@@ -137,10 +138,10 @@ static void load_input(const char* path) {
     char* hash = strchr(line, '#');
     if (hash) *hash = 0;
     int frame;
-    char btn[128];
-    if (sscanf(line, "%d %127s", &frame, btn) != 2) continue;
+    char btn[128], btn2[128] = "-";
+    if (sscanf(line, "%d %127s %127s", &frame, btn, btn2) < 2) continue;
     if (g_nevents == cap) { cap = cap ? cap * 2 : 32; g_events = realloc(g_events, cap * sizeof(*g_events)); }
-    g_events[g_nevents++] = (InputEvent){frame, parse_buttons(btn, ln)};
+    g_events[g_nevents++] = (InputEvent){frame, parse_buttons(btn, ln), parse_buttons(btn2, ln)};
   }
   fclose(f);
 }
@@ -239,10 +240,11 @@ int main(int argc, char** argv) {
   uint32_t vhash = 0, ahash = 0;
   double total = 0, worst = 0;
   int ev = 0;
-  uint16_t pad = 0;
+  uint16_t pad = 0, pad2 = 0;
   for (int f = 0; f < frames; f++) {
-    while (ev < g_nevents && g_events[ev].frame <= f) pad = g_events[ev++].pad;
+    while (ev < g_nevents && g_events[ev].frame <= f) { pad = g_events[ev].pad; pad2 = g_events[ev++].pad2; }
     snescore_set_pad(pad);
+    snescore_set_pad2(pad2);
     snescore_skip_render(f % render_every != 0);
 
     double t0 = now_ms();

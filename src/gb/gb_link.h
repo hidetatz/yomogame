@@ -55,9 +55,9 @@
 // acknowledges and retries them (broadcasts lose ~1%).
 
 #include <Arduino.h>
-#include <esp_event.h>
 #include <esp_now.h>
-#include <esp_wifi.h>
+
+#include "../radio.h"
 
 #define PEANUT_GB_HEADER_ONLY 1
 #include "gb_config.h"
@@ -96,12 +96,11 @@ static constexpr uint32_t kBusyGiveUpUs = 40000;
 #endif
 static constexpr uint32_t kHelloMs = 500;
 static constexpr uint32_t kPeerTimeoutMs = 3000;
-static const uint8_t kBroadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+using radio::kBroadcast;
 
 struct State {
   struct gb_s* gb = nullptr;
   volatile bool up = false;
-  bool event_loop = false;
   char title[16] = {};                 // ours, sent in HELLO
   char peer_title[17] = {};            // the peer's, from its HELLO
 
@@ -180,12 +179,7 @@ static bool drop_it() { return (esp_random() % 100) < GB_LINK_DROP; }
 static void set_peer(const uint8_t* mac) {
   if (st.has_peer) esp_now_del_peer(st.peer);
   memcpy(st.peer, mac, 6);
-  esp_now_peer_info_t info{};
-  memcpy(info.peer_addr, mac, 6);
-  info.channel = 0;
-  info.ifidx = WIFI_IF_STA;
-  info.encrypt = false;
-  esp_now_add_peer(&info);
+  radio::add_peer(mac);
   st.has_peer = true;
   Serial.printf("[gblink] peer %02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
@@ -347,52 +341,11 @@ static enum gb_serial_rx_ret_e serial_rx(struct gb_s*, uint8_t* in) {
   return GB_SERIAL_RX_SUCCESS;
 }
 
-// Starts Wi-Fi and ESP-NOW (the cable goes in). Wi-Fi is brought up directly
-// with ESP-IDF, not Arduino's WiFi.mode(): that also starts the TCP/IP stack
-// and its network interfaces, which ESP-NOW doesn't use, and sizes the
-// receive buffers for a network connection (4 static + 32 dynamic). A byte
-// at a time needs few: ~21KB of internal RAM in all, which the GB scene
-// keeps free for it (GbScene::kLinkReserve).
+// Starts Wi-Fi and ESP-NOW (the cable goes in): ~21KB of internal RAM,
+// which the GB scene keeps free for it (GbScene::kLinkReserve).
 inline bool begin_radio() {
   if (st.up) return true;
-  esp_err_t e;
-  if (!st.event_loop) {
-    e = esp_event_loop_create_default();   // Wi-Fi posts its events there
-    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) { Serial.printf("[gblink] event loop: %s\n", esp_err_to_name(e)); return false; }
-    st.event_loop = true;
-  }
-  wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-  cfg.static_rx_buf_num = 2;
-  cfg.dynamic_rx_buf_num = 8;
-  cfg.tx_buf_type = 1;          // dynamic
-  cfg.static_tx_buf_num = 0;
-  cfg.dynamic_tx_buf_num = 8;
-  cfg.cache_tx_buf_num = 4;     // can't be zero (Arduino's note)
-  cfg.ampdu_rx_enable = 0;
-  cfg.ampdu_tx_enable = 0;
-  cfg.nvs_enable = 0;
-  if ((e = esp_wifi_init(&cfg)) != ESP_OK) { Serial.printf("[gblink] wifi init: %s\n", esp_err_to_name(e)); return false; }
-  esp_wifi_set_storage(WIFI_STORAGE_RAM);
-  esp_wifi_set_mode(WIFI_MODE_STA);
-  if ((e = esp_wifi_start()) != ESP_OK) {
-    Serial.printf("[gblink] wifi start: %s\n", esp_err_to_name(e));
-    esp_wifi_deinit();
-    return false;
-  }
-  esp_wifi_set_ps(WIFI_PS_NONE);   // modem sleep would hold received packets until a beacon interval
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("[gblink] esp_now_init failed");
-    esp_wifi_stop();
-    esp_wifi_deinit();
-    return false;
-  }
-  esp_now_register_recv_cb(on_recv);
-  esp_now_register_send_cb(on_sent);
-  esp_now_peer_info_t info{};
-  memcpy(info.peer_addr, kBroadcast, 6);
-  info.ifidx = WIFI_IF_STA;
-  esp_now_add_peer(&info);
+  if (!radio::begin("gblink", on_recv, on_sent)) return false;
   // a fresh start: no peer yet, and a sequence the other side hasn't seen
   st.has_peer = false;
   st.peer_title[0] = '\0';
@@ -402,11 +355,6 @@ inline bool begin_radio() {
   st.m_hash = st.s_hash = 2166136261u;
   st.hello_ms = millis() - kHelloMs;   // say HELLO at once
   st.up = true;
-  uint8_t mac[6];
-  esp_wifi_get_mac(WIFI_IF_STA, mac);
-  Serial.printf("[gblink] up, mac %02X:%02X:%02X:%02X:%02X:%02X, internal free %u (largest %u)\n",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   return true;
 }
 
@@ -415,12 +363,9 @@ inline bool begin_radio() {
 inline void end_radio() {
   if (!st.up) return;
   st.up = false;   // on_recv ignores what still comes in
-  esp_now_deinit();
-  esp_wifi_stop();
-  esp_wifi_deinit();
+  radio::end("gblink");
   st.has_peer = false;
   st.peer_title[0] = '\0';
-  Serial.printf("[gblink] down, internal free %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
 enum class Status { Off, Searching, Connected };

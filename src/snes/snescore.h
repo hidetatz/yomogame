@@ -27,7 +27,14 @@ void snescore_set_audio_rate(int hz);
 bool snescore_init(void);
 // Takes ownership of `rom` (malloc'd; used in place).
 bool snescore_load_owned(uint8_t* rom, int len);
+// Power-on reset (the cart RAM kept).
+void snescore_reset(void);
 void snescore_set_pad(uint16_t pad);
+// Controller 2 (SNES two-player).
+void snescore_set_pad2(uint16_t pad);
+// A hash of the game-visible state (work RAM, sound RAM, CPU registers):
+// equal on two devices that ran the same frames on the same inputs.
+uint32_t snescore_state_hash(void);
 // Emulates one frame (to the start of vblank).
 void snescore_run_frame(void);
 
