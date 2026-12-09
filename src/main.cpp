@@ -7,6 +7,7 @@
 #include <input.h>
 
 #include "board.h"
+#include "screen_area.h"
 #include "yomogame.h"
 
 // Pins and panel size are per board (board.h, selected by the PlatformIO
@@ -26,7 +27,8 @@ void setup() {
   // to the right (seen from the front), which is rotation 1; if the picture
   // comes out upside down on real hardware, use 3.
   screen.setRotation(1);
-  screen.fillScreen(TFT_BLACK);
+  screen.fillScreen(TFT_BLACK);   // the whole panel, hidden columns too
+  yomogame::screen_area::use(screen);
   digitalWrite(TFT_BL, HIGH);
 
   using namespace board;

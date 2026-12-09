@@ -22,6 +22,7 @@
 #include <volume_overlay.h>
 
 #include "../scene.h"
+#include "../screen_area.h"
 #include "../battery_badge.h"
 #include "../menu_ui.h"
 #include "../tetris/tetris_sound.h"
@@ -1007,6 +1008,7 @@ class SnesScene : public Scene {
       s.init();
       s.setRotation(1);
       s.fillScreen(TFT_BLACK);
+      screen_area::use(s);
       return true;
     }
 
@@ -1019,7 +1021,10 @@ class SnesScene : public Scene {
       spi_device_polling_transmit(lcd_, &t);
     }
 
+    // x in the screen area (board.h): the panel's columns from SCREEN_X0
     void lcd_window(int x0, int y0, int x1, int y1) {
+      x0 += SCREEN_X0;
+      x1 += SCREEN_X0;
       uint8_t caset = 0x2a, raset = 0x2b, ramwr = 0x2c;
       uint8_t c[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
       uint8_t r[4] = {(uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1};

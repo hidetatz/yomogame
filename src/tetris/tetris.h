@@ -16,6 +16,7 @@
 #include "../board.h"
 #include "../menu_ui.h"
 #include "../scene.h"
+#include "../screen_area.h"
 
 #include "tetris_common.h"
 #include "tetris_buffer.h"
@@ -94,7 +95,7 @@ class TetrisScene : public Scene {
       // buffer (256 frames, ~12ms): let it finish before Sound goes
       vTaskDelay(pdMS_TO_TICKS(30));
       delete sound_; sound_ = nullptr;
-      ctx.screen.resetViewport();
+      screen_area::use(ctx.screen);
     }
 
   private:
@@ -131,9 +132,9 @@ class TetrisScene : public Scene {
     // viewport offsets and clips every draw, sprites included. The setup
     // screen uses the whole panel.
     static void game_viewport(TFT_eSPI& s) {
-      s.resetViewport();
+      screen_area::use(s);
       s.fillScreen(TFT_BLACK);
-      s.setViewport((SCREEN_W - kLayoutW) / 2, (SCREEN_H - kLayoutH) / 2, kLayoutW, kLayoutH);
+      screen_area::set(s, (SCREEN_W - kLayoutW) / 2, (SCREEN_H - kLayoutH) / 2, kLayoutW, kLayoutH);
     }
 
     /* ---- setup screen (the menu design, src/menu_ui.h) ---- */
@@ -156,7 +157,7 @@ class TetrisScene : public Scene {
     void enter_menu(Context& ctx) {
       TFT_eSPI& s = ctx.screen;
       const ui::Theme& t = ui::theme(ui::Sys::Tetris);
-      s.resetViewport();
+      screen_area::use(s);
       s.fillScreen(t.screen);
       header_.draw(s, ui::Sys::Tetris, nullptr);
       s.fillRect(kPanelX, kPanelY, kPanelW, kPanelH, ui::rgb(0x081314));

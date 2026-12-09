@@ -8,7 +8,16 @@
 // wired but are not application GPIOs, so they don't appear below.
 
 // hardware/kicad/yomogame_v2/yomogame_v2.kicad_sch (design_v2.md sec 7)
-#define SCREEN_W 320
+//
+// The panel is 320x240 (LCD_W), 40.8mm of picture across; the case hides
+// its left SCREEN_X0 columns (seen from the front) so that the
+// picture sits in the middle of the case: the FPC side of the panel needs
+// 7mm from the case edge to the glass, and the left side gets the same.
+// Everything is laid out in the SCREEN_W x SCREEN_H that is left, from
+// x = SCREEN_X0 on the panel (screen_area.h); nothing draws left of it.
+#define LCD_W 320
+#define SCREEN_X0 38   // ~4.8mm at 320px / 40.8mm (4.4mm computed, 35px; set by eye on the case)
+#define SCREEN_W (LCD_W - SCREEN_X0)
 #define SCREEN_H 240
 
 namespace board {

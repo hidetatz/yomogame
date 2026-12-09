@@ -11,6 +11,7 @@
 
 #include "battery_badge.h"
 #include "power.h"
+#include "board.h"
 
 namespace yomogame {
 
@@ -118,7 +119,7 @@ class FramePusher {
           screen_->pushImage(x_, y_, dw_, dh_, const_cast<uint16_t*>(src));
         } else {
           screen_->startWrite();
-          screen_->setAddrWindow(x_, y_, dw_, dh_);
+          screen_->setAddrWindow(SCREEN_X0 + x_, y_, dw_, dh_);   // raw: not through the viewport
           for (int oy = 0; oy < dh_; oy++) {
             const uint16_t* srow = src + (oy * sh_ / dh_) * sw_;
             for (int ox = 0; ox < dw_; ox++) row[ox] = srow[xmap_[ox]];

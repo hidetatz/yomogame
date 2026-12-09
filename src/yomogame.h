@@ -18,6 +18,7 @@
 #include "menu_ui.h"
 #include "power.h"
 #include "scene.h"
+#include "screen_area.h"
 #include "tetris/tetris.h"
 #include "nes/nes_scene.h"
 #include "gb/gb_scene.h"
@@ -391,7 +392,7 @@ class MainLoop {
       TFT_eSPI& s = ctx_.screen;
       int32_t vx = s.getViewportX(), vy = s.getViewportY(), vw = s.getViewportWidth(), vh = s.getViewportHeight();
       bool vd = s.getViewportDatum();
-      s.resetViewport();
+      screen_area::use(s);
       push_game_battery(game_battery_, s, power_.status());
       s.setViewport(vx, vy, vw, vh, vd);
     }
@@ -405,7 +406,7 @@ class MainLoop {
     void shutdown_low_battery() {
       Serial.printf("[power] low battery (%dmV), shutting down\n", power_.status().battery_mv);
       TFT_eSPI& s = ctx_.screen;
-      s.resetViewport();
+      screen_area::use(s);
       s.fillScreen(TFT_BLACK);
       s.setTextDatum(MC_DATUM);
       s.setTextColor(TFT_RED, TFT_BLACK);
