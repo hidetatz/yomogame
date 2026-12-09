@@ -1052,11 +1052,15 @@ class SnesScene : public Scene {
         draw_volume();
         draw_battery();
         uint32_t now = micros();
+#ifdef SNES_SHOW_FPS
         if (now - fps_t >= 1000000) {
           float sec = (now - fps_t) / 1e6f;
           draw_fps((int)((run_index_ - fps_run) / sec + 0.5f), (int)((shown_total_ - fps_shown) / sec + 0.5f));
           fps_t = now, fps_run = run_index_, fps_shown = shown_total_;
         }
+#else
+        (void)now, (void)fps_t, (void)fps_run, (void)fps_shown;
+#endif
         if (!got) continue;
         uint32_t t0 = micros();
 #ifndef SNES_NO_DISPLAY
@@ -1077,7 +1081,9 @@ class SnesScene : public Scene {
     }
 
     // Frame rate readout in the left border (outside the 256-wide picture,
-    // so it costs the emulation nothing): emulated fps in white above,
+    // so it costs the emulation nothing), with SNES_SHOW_FPS only
+    // (env:v2-snes-fps): the case covers most of that border, and the
+    // narrower one left overlaps it. Emulated fps in white above,
     // shown fps in grey below, 3x5 digits drawn 3x. Sent once a second, only
     // when a number changed (~1.5KB).
     static constexpr int kFpsScale = 3, kFpsX = 5, kFpsY = 4;
@@ -1166,7 +1172,7 @@ class SnesScene : public Scene {
 
     // The battery badge right of the picture, as the other games show it
     // (battery_badge.h): drawn into its sprite (memory only), sent here.
-    BatteryBadge battery_{BatteryBadge::Layout::Stacked};
+    BatteryBadge battery_{BatteryBadge::Layout::Column};
 
     void draw_battery() {
       if (!battery_.update(*screen_, power_->status())) return;

@@ -383,7 +383,7 @@ class MainLoop {
     static constexpr unsigned long kPowerPollMs = 3000;
 
     power::Power power_;
-    BatteryBadge game_battery_{BatteryBadge::Layout::Stacked};
+    BatteryBadge game_battery_{BatteryBadge::Layout::Column};
     bool shell_battery_{false};   // drawn for the current scene last tick
 
     // The games' battery badge, for scenes that draw the panel from this

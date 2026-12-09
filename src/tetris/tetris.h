@@ -140,9 +140,10 @@ class TetrisScene : public Scene {
     /* ---- setup screen (the menu design, src/menu_ui.h) ---- */
 
     static constexpr int kRowX = 12, kRowY0 = 42, kRowPitch = 42;   // label, then its options
-    static constexpr int kChipW = 56, kChipH = 22, kChipGap = 6;
-    // the animated well on the right
-    static constexpr int kPanelW = 84, kPanelH = 168, kPanelX = SCREEN_W - 14 - kPanelW, kPanelY = 44;
+    static constexpr int kChipW = 50, kChipH = 22, kChipGap = 5;
+    // the animated well on the right (the 282px wide screen area: clear of
+    // the rows, which end at kRowSpriteW)
+    static constexpr int kPanelW = 80, kPanelH = 168, kPanelX = SCREEN_W - 10 - kPanelW, kPanelY = 44;
     static constexpr int kWell = 72;   // the well icon at 3/2
     // Starting level: the fall-speed table goes well past 20. Garbage: of
     // the well's 20 rows, at least 5 are left free.
@@ -183,7 +184,10 @@ class TetrisScene : public Scene {
 
     // The settings' rows are drawn into a sprite and sent whole (drawn on
     // the panel, each change flickered), and only the rows that changed.
-    static constexpr int kRowSpriteW = kRowX + 3 * kChipW + 2 * kChipGap + 4, kRowSpriteH = kRowPitch - 4;
+    // (wide enough for the starting level's bar: 19 steps of 6px from kRowX + 52)
+    static constexpr int kRowSpriteW = 180, kRowSpriteH = kRowPitch - 4;
+    static_assert(kRowX + 3 * kChipW + 2 * kChipGap <= kRowSpriteW, "mode chips past the row");
+    static_assert(kRowSpriteW + 8 <= kPanelX, "rows under the well's panel");
     TFT_eSprite* row_{nullptr};
     int row_key_[3]{-1, -1, -1};
 

@@ -81,7 +81,7 @@ class FramePusher {
     TFT_eSPI* screen_{nullptr};
     volui::VolumeOverlay* overlay_{nullptr};
     power::Power* power_{nullptr};
-    BatteryBadge battery_{BatteryBadge::Layout::Stacked};
+    BatteryBadge battery_{BatteryBadge::Layout::Column};
     uint16_t* buf_[2]{nullptr, nullptr};
     int sw_{0}, sh_{0}, dw_{0}, dh_{0}, x_{0}, y_{0};
     bool scale_{false};
@@ -98,12 +98,16 @@ class FramePusher {
       uint8_t s = link_fn_();
       if (s == link_shown_) return;
       link_shown_ = s;
-      const int y = kGameBatteryY + 28;   // under the battery badge (22px high)
-      screen_->fillRect(kGameBatteryX, y, 32, 10, TFT_BLACK);
+      // under the battery badge (20px high), one letter per line
+      const int y = kGameBatteryY + 20 + 8;
+      screen_->fillRect(kGameBatteryX, y, 9, 32, TFT_BLACK);
       if (!s) return;
       screen_->setTextDatum(TC_DATUM);
       screen_->setTextColor(s == 2 ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
-      screen_->drawString("LINK", kGameBatteryX + 16, y + 1, 1);
+      for (int i = 0; i < 4; i++) {
+        char c[2] = {"LINK"[i], 0};
+        screen_->drawString(c, kGameBatteryX + 5, y + i * 8, 1);
+      }
     }
 
     static void trampoline(void* p) { static_cast<FramePusher*>(p)->loop(); }
