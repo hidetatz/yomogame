@@ -29,7 +29,7 @@ class TetrisRecords {
       int i = index(r.mode);
       uint32_t v;
       if (r.mode == GameMode::L99999) {
-        if (r.code == GameResultCode::Cancel || r.score <= 0) return false;
+        if (r.code == GameResultCode::Cancel || r.code == GameResultCode::Restart || r.score <= 0) return false;
         v = (uint32_t)r.score;
         if (v <= vals_[i]) return false;
       } else {

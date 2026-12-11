@@ -462,6 +462,7 @@ class GameLogic {
 
         bool failed = false;
         bool quitted = false;
+        bool restarted = false;
         bool cleared = false;
 
         if (btns.START && !prev_input.START) {
@@ -474,15 +475,20 @@ class GameLogic {
         }
 
         if (paused) {
-          if ((btns.UP && !prev_input.UP) || (btns.DOWN && !prev_input.DOWN)) {
+          // RESUME / RESTART / QUIT, wrapping round
+          int d = (btns.DOWN && !prev_input.DOWN) - (btns.UP && !prev_input.UP);
+          if (d != 0) {
             sound.sound_cursor();
-            pause_selected = (pause_selected == PauseOption::RESUME) ? PauseOption::QUIT : PauseOption::RESUME;
+            pause_selected = (PauseOption)(((int)pause_selected + d + 3) % 3);
           }
 
           if (btns.A && !prev_input.A) {
             if (pause_selected == PauseOption::QUIT) {
               sound.sound_cancel();
               quitted = true;
+            } else if (pause_selected == PauseOption::RESTART) {
+              sound.sound_cancel();
+              restarted = true;
             } else {
               sound.sound_resume();
               paused = false;
@@ -612,6 +618,7 @@ class GameLogic {
         prev_input = btns;
 
         if (quitted) { final_result = game_cancel(); break; }
+        if (restarted) { final_result = game_stats(GameResultCode::Restart); break; }
         if (failed)  { final_result = game_fail();  break; }
         if (cleared) { final_result = game_clear(); break; }
 
@@ -678,6 +685,13 @@ class GameLogic {
 
       snap.is_paused = paused;
       snap.pause_selected = pause_selected;
+    }
+
+    // Before main_loop: the board, HOLD and NEXT as they start (time 0), for
+    // the countdown's screen.
+    void publish_initial() {
+      game_started_at = millis();
+      publish_snapshot();
     }
 
     void publish_snapshot() {

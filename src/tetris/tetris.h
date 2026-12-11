@@ -47,8 +47,17 @@ class Play {
 
     ~Play() { vSemaphoreDelete(done_sem); }
 
-    void begin() {
+    // The screen as the game starts (the countdown's), the logic not yet
+    // running.
+    void prepare() {
       renderer.setup_screen();
+      logic.publish_initial();
+      renderer.bare_board = true;
+      renderer.render_frame();
+    }
+
+    void start() {
+      renderer.bare_board = false;
       xTaskCreatePinnedToCore(logic_trampoline, "logic", 8192, this, 2, &logic_task, 1);
     }
 
@@ -84,7 +93,7 @@ class TetrisScene : public Scene {
     // the shell can draw the battery badge beside it. The setup screen has
     // the battery in its header.
     bool shell_draws_battery() override { return state_ != State::MENU; }
-    uint16_t overlay_bg() override { return state_ == State::MENU ? ui::theme(ui::Sys::Tetris).screen : TFT_BLACK; }
+    uint16_t overlay_bg() override { return state_ == State::MENU ? ui::theme(ui::Sys::Tetris).screen : tetris_colors::kBg; }
 
     void exit(Context& ctx) override {
       if (panel_) { panel_->deleteSprite(); delete panel_; panel_ = nullptr; }
@@ -131,9 +140,13 @@ class TetrisScene : public Scene {
     // panel it is drawn centred, with the sides left black. The
     // viewport offsets and clips every draw, sprites included. The setup
     // screen uses the whole panel.
-    static void game_viewport(TFT_eSPI& s) {
+    // The ground goes over the whole area, the shell's battery column
+    // included (the badge is drawn on overlay_bg()); that column is cleared
+    // only coming from the setup screen, so a restart doesn't wipe the badge.
+    void game_viewport(TFT_eSPI& s) {
       screen_area::use(s);
-      s.fillScreen(TFT_BLACK);
+      if (state_ == State::MENU) s.fillScreen(tetris_colors::kBg);
+      else s.fillRect(0, 0, tetris_colors::kAreaW, SCREEN_H, tetris_colors::kBg);
       screen_area::set(s, (SCREEN_W - kLayoutW) / 2, (SCREEN_H - kLayoutH) / 2, kLayoutW, kLayoutH);
     }
 
@@ -330,8 +343,14 @@ class TetrisScene : public Scene {
       return nullptr;
     }
 
+    // The game's screen (frames, HOLD, NEXT, the board as it starts) with
+    // the mode's name and 3, 2, 1 over the board; the game is made now and
+    // started when the count is over.
     void enter_countdown(Context& ctx) {
       game_viewport(ctx.screen);
+      play_ = new Play(selected_mode_, selected_level_, *sound_, selected_garbage_,
+                       ctx.buttons, ctx.screen, dp_);
+      play_->prepare();
       countdown_started_ = millis();
       countdown_step_drawn_ = -1;
       state_ = State::COUNTDOWN;
@@ -344,18 +363,31 @@ class TetrisScene : public Scene {
         countdown_step_drawn_ = step;
         sound_->sound_countdown();
         const char* s = (step == 0) ? "3" : (step == 1) ? "2" : "1";
-        ctx.screen.fillScreen(TFT_BLACK);
-        ctx.screen.setTextColor(TFT_WHITE, TFT_BLACK);
-        ctx.screen.setTextDatum(MC_DATUM);
-        ctx.screen.drawString(s, dp_.menu_sprite_width / 2, dp_.menu_sprite_height / 2, 2);
+        TFT_eSprite& board = play_->renderer.board_sprite;
+        int bw = dp_.board_sprite_width, bh = dp_.board_sprite_height;
+        int cx = dp_.board_sprite_x + bw / 2, cy = dp_.board_sprite_y + bh / 2;
+        TFT_eSPI& g = ctx.screen;
+        g.setTextSize(1);
+        g.setTextDatum(MC_DATUM);
+        if (step == 0) {
+          // the mode's name once (over a bare board: the garbage comes in
+          // with the start, under the name it was hard to read): wiped and
+          // drawn again each step, it flickered
+          g.setTextColor(tetris_colors::kSub);
+          const char* mode = selected_mode_ == GameMode::L40 ? "40 LINES" : selected_mode_ == GameMode::L150 ? "150 LINES" : "ENDLESS";
+          g.drawString(mode, cx, cy - 20, 1);
+        } else {
+          // the board again under the last digit only
+          board.pushSprite(dp_.board_sprite_x + bw / 2 - 10, dp_.board_sprite_y + bh / 2 - 12,
+                           bw / 2 - 10, bh / 2 - 12, 20, 24);
+        }
+        g.setTextColor(TFT_WHITE);
+        g.drawString(s, cx, cy, 2);
       }
     }
 
     void enter_playing(Context& ctx) {
-      ctx.screen.fillScreen(TFT_BLACK);
-      play_ = new Play(selected_mode_, selected_level_, *sound_, selected_garbage_,
-                       ctx.buttons, ctx.screen, dp_);
-      play_->begin();
+      play_->start();
       sound_->start_bgm();
       state_ = State::PLAYING;
     }
@@ -375,6 +407,10 @@ class TetrisScene : public Scene {
         enter_menu(ctx);
         return;
       }
+      if (r.code == GameResultCode::Restart) {
+        enter_countdown(ctx);
+        return;
+      }
       last_result_ = r;
       new_best_ = TetrisRecords::get().record(r);
       result_drawn_ = false;
@@ -388,7 +424,7 @@ class TetrisScene : public Scene {
       if (!result_drawn_) {
         if (last_result_->code == GameResultCode::Clear) sound_->sound_success();
         else if (last_result_->code == GameResultCode::Fail) sound_->sound_fail();
-        ctx.screen.fillScreen(TFT_BLACK);
+        ctx.screen.fillScreen(tetris_colors::kBg);
         draw_result(ctx.screen, *last_result_);
         result_drawn_ = true;
         prev_ = ctx.buttons.get();
@@ -400,68 +436,77 @@ class TetrisScene : public Scene {
       prev_ = btns;
     }
 
+    // The result: the outcome on top, the time in a wide cell, the rest in a
+    // 3x3 grid of cells (label over value), then the key.
     void draw_result(TFT_eSPI& screen, const GameResult& result) {
+      using namespace tetris_colors;
+      static constexpr int kW = 216, kH = 170;
+      static constexpr int kPad = 8, kCellW = 64, kCellH = 26, kGap = 4;
       TFT_eSprite s(&screen);
-      if (!s.createSprite(dp_.result_sprite_width, dp_.result_sprite_height)) {
+      if (!s.createSprite(kW, kH)) {
         Serial.println("[tetris] result sprite alloc failed");
         return;
       }
 
-      s.drawRect(0, 0, dp_.result_sprite_width, dp_.result_sprite_height, TFT_WHITE);
-      s.fillRect(1, 1, dp_.result_sprite_width - 2, dp_.result_sprite_height - 2, TFT_BLACK);
+      s.fillSprite(kBg);
+      s.drawRect(0, 0, kW, kH, kFrame);
+      s.setTextSize(1);
 
-      s.setTextColor(TFT_WHITE, TFT_BLACK);
-      s.setTextDatum(TL_DATUM);
-      s.drawString("Score", dp_.result_label_x_in_sprite, dp_.result_score_y_in_sprite, 1);
-      s.drawString("Time", dp_.result_label_x_in_sprite, dp_.result_time_y_in_sprite, 1);
-      s.drawString("Lines", dp_.result_label_x_in_sprite, dp_.result_lines_y_in_sprite, 1);
-      s.drawString("Level", dp_.result_label_x_in_sprite, dp_.result_level_y_in_sprite, 1);
-      s.drawString("Tetrises", dp_.result_label_x_in_sprite, dp_.result_tetris_y_in_sprite, 1);
-      s.drawString("T-Spins", dp_.result_label_x_in_sprite, dp_.result_tspins_y_in_sprite, 1);
-      s.drawString("Max Combos", dp_.result_label_x_in_sprite, dp_.result_maxcombos_y_in_sprite, 1);
-      s.drawString("Holds", dp_.result_label_x_in_sprite, dp_.result_holds_y_in_sprite, 1);
-      s.drawString("TPM", dp_.result_label_x_in_sprite, dp_.result_tpm_y_in_sprite, 1);
-      s.drawString("LPM", dp_.result_label_x_in_sprite, dp_.result_lpm_y_in_sprite, 1);
-
-      std::string code_str = result.code == GameResultCode::Clear ? "Clear!!" : result.code == GameResultCode::Fail ? "Fail..." : "Canceled";
-      uint16_t result_color = result.code == GameResultCode::Clear ? TFT_GREEN : result.code == GameResultCode::Fail ? TFT_ORANGE : TFT_WHITE;
-
-      if (new_best_) { code_str += "  NEW BEST!"; result_color = TFT_YELLOW; }
-      s.setTextColor(result_color, TFT_BLACK);
+      // the outcome, doubled like the pause's title: a clear in the accent,
+      // a top-out in the goal line's red, a cancel in the labels' dim
+      const char* outcome = result.code == GameResultCode::Clear ? "CLEAR!"
+                          : result.code == GameResultCode::Fail  ? "GAME OVER" : "CANCELED";
+      uint16_t outcome_color = result.code == GameResultCode::Clear ? kAccent
+                             : result.code == GameResultCode::Fail  ? kGoalText : kLabel;
+      s.setTextColor(outcome_color, kBg);
       s.setTextDatum(TC_DATUM);
-      s.drawString(code_str.c_str(), dp_.result_sprite_width / 2, dp_.result_result_y_in_sprite, 1);
+      s.setTextSize(2);
+      s.drawString(outcome, kW / 2, 8, 1);
+      s.setTextSize(1);
 
-      s.setTextColor(TFT_WHITE, TFT_BLACK);
-      s.setTextDatum(TR_DATUM);
-      s.drawString(std::to_string(result.score).c_str(), dp_.result_value_x_right_in_sprite, dp_.result_score_y_in_sprite, 1);
+      auto cell = [&](int x, int y, int w, const char* label, const char* value) {
+        s.fillRect(x, y, w, kCellH, kCellBg);
+        s.drawRect(x, y, w, kCellH, kCellEdge);
+        s.setTextDatum(TL_DATUM);
+        s.setTextColor(kLabel, kCellBg);
+        s.drawString(label, x + 3, y + 4, 1);
+        s.setTextColor(TFT_WHITE, kCellBg);
+        s.drawString(value, x + 3, y + 14, 1);
+      };
 
-      int hours = result.elapsed_ms / (1000 * 60 * 60);
       int minutes = result.elapsed_ms / (1000 * 60);
       int seconds = (result.elapsed_ms / 1000) % 60;
       int centis = (result.elapsed_ms % 1000) / 10;
-      char time[12];
-      snprintf(time, sizeof(time), "%02d:%02d:%02d:%02d", hours, minutes, seconds, centis);
-      s.drawString(time, dp_.result_value_x_right_in_sprite, dp_.result_time_y_in_sprite, 1);
+      char time[16];
+      snprintf(time, sizeof(time), "%02d:%02d:%02d", minutes, seconds, centis);
+      int gy = 30;
+      cell(kPad, gy, kW - 2 * kPad, "TIME", time);
+      if (new_best_) {  // in the wide cell's right, by the time
+        s.setTextColor(kTitle, kCellBg);
+        s.setTextDatum(TR_DATUM);
+        s.drawString("NEW BEST!", kW - kPad - 4, gy + 9, 1);
+      }
 
-      s.drawString(std::to_string(result.removed_lines).c_str(), dp_.result_value_x_right_in_sprite, dp_.result_lines_y_in_sprite, 1);
-      s.drawString(std::to_string(result.level_at_last).c_str(), dp_.result_value_x_right_in_sprite, dp_.result_level_y_in_sprite, 1);
-      s.drawString(std::to_string(result.tetris_count).c_str(), dp_.result_value_x_right_in_sprite, dp_.result_tetris_y_in_sprite, 1);
-      s.drawString(std::to_string(result.tspins).c_str(), dp_.result_value_x_right_in_sprite, dp_.result_tspins_y_in_sprite, 1);
-      s.drawString(std::to_string(result.max_combos).c_str(), dp_.result_value_x_right_in_sprite, dp_.result_maxcombos_y_in_sprite, 1);
-      s.drawString(std::to_string(result.holds).c_str(), dp_.result_value_x_right_in_sprite, dp_.result_holds_y_in_sprite, 1);
+      char v[9][16];
+      snprintf(v[0], 16, "%d", result.score);
+      snprintf(v[1], 16, "%d", result.removed_lines);
+      snprintf(v[2], 16, "%d", result.level_at_last);
+      snprintf(v[3], 16, "%d", result.tetris_count);
+      snprintf(v[4], 16, "%d", result.tspins);
+      snprintf(v[5], 16, "%d", result.max_combos < 0 ? 0 : result.max_combos);
+      snprintf(v[6], 16, "%d", result.holds);
+      snprintf(v[7], 16, "%.1f", result.tpm);
+      snprintf(v[8], 16, "%.1f", result.lpm);
+      static const char* const names[9] = {"SCORE", "LINES", "LEVEL", "TETRISES", "T-SPINS", "MAX COMBO", "HOLDS", "TPM", "LPM"};
+      gy += kCellH + kGap;
+      for (int i = 0; i < 9; i++)
+        cell(kPad + (i % 3) * (kCellW + kGap), gy + (i / 3) * (kCellH + kGap), kCellW, names[i], v[i]);
 
-      char tpm_str[6];
-      char lpm_str[6];
-      snprintf(tpm_str, sizeof(tpm_str), "%.1f", result.tpm);
-      snprintf(lpm_str, sizeof(lpm_str), "%.1f", result.lpm);
-      s.drawString(tpm_str, dp_.result_value_x_right_in_sprite, dp_.result_tpm_y_in_sprite, 1);
-      s.drawString(lpm_str, dp_.result_value_x_right_in_sprite, dp_.result_lpm_y_in_sprite, 1);
-
-      s.setTextColor(TFT_GREEN, TFT_BLACK);
+      s.setTextColor(kLabel, kBg);
       s.setTextDatum(TC_DATUM);
-      s.drawString("Press B for menu", dp_.result_sprite_width / 2, dp_.result_msg_y_in_sprite, 1);
+      s.drawString("PRESS B FOR MENU", kW / 2, kH - 14, 1);
 
-      s.pushSprite(dp_.result_sprite_x, dp_.result_sprite_y);
+      s.pushSprite((240 - kW) / 2, (240 - kH) / 2);
       s.deleteSprite();
     }
 

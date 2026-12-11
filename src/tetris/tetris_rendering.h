@@ -10,8 +10,35 @@
 
 #include <yomogi.h>
 
+#include "tetris_font.h"  // anti-aliased faces for the headings and stats
+
 #include "tetris_common.h"
 #include "tetris_buffer.h"
+
+// Colours (design: "yomogame テトリス UIデザイン案", A): a navy ground,
+// cyan frames, the board's ground with a 1px grid between the cells.
+namespace tetris_colors {
+constexpr uint16_t rgb(uint32_t h) {
+  return (uint16_t)((((h >> 16) & 0xF8) << 8) | (((h >> 8) & 0xFC) << 3) | ((h & 0xFF) >> 3));
+}
+constexpr uint16_t kBg      = rgb(0x060a12);
+constexpr uint16_t kFrame   = rgb(0x2bd9c5);
+constexpr uint16_t kBoardBg = rgb(0x0a1220);
+constexpr uint16_t kGrid    = rgb(0x101d2e);
+constexpr uint16_t kSub     = rgb(0xb9c9d4);   // secondary text (the countdown's mode name)
+constexpr uint16_t kGoal     = rgb(0xff5a7a);  // the lines-to-go line
+constexpr uint16_t kGoalGlow = rgb(0x5a2a3c);  // kGoal at ~30% over kBoardBg
+constexpr uint16_t kGoalText = rgb(0xff8aa0);
+constexpr uint16_t kCellBg   = rgb(0x0a1322);  // the result's cells
+constexpr uint16_t kCellEdge = rgb(0x13243a);
+constexpr uint16_t kDim      = rgb(0x6f8a9a);  // their labels
+constexpr uint16_t kLabel    = rgb(0x6fb8b0);  // play screen labels: the menu's dim
+constexpr uint16_t kAccent   = rgb(0x2bd9c5);  // the chosen item: the menu's accent
+constexpr uint16_t kTitle    = rgb(0xd9fffa);  // a heading: the menu's title
+// The game's area of the screen: the rest (the right 13px) is the shell's
+// battery column, on the same ground.
+constexpr int kAreaW = 269;
+}  // namespace tetris_colors
 
 struct DisplayParameters {
   // menu and result
@@ -103,6 +130,8 @@ struct DisplayParameters {
   // stats labels
   const int goal_label_y;
   const int level_label_y;
+  const int goal_y;
+  const int level_y;
   const int tetris_label_y;
   const int tspin_label_y;
   const int combo_label_y;
@@ -177,6 +206,7 @@ struct DisplayParameters {
   const int pause_sprite_y;
   const int pause_sprite_title_y_in_sprite;
   const int pause_sprite_resume_y_in_sprite;
+  const int pause_sprite_restart_y_in_sprite;
   const int pause_sprite_quit_y_in_sprite;
 
   // yomogi image
@@ -249,7 +279,7 @@ const DisplayParameters disp_param_240x240 {
   // hold label
   .hold_label_font = 2,
   .hold_label_x_center = 32,
-  .hold_label_y = 9,
+  .hold_label_y = 12,
 
   // hold box 1:1
   .hold_box_width = 42,
@@ -265,32 +295,34 @@ const DisplayParameters disp_param_240x240 {
   .hold_mino_block_size = 8,
   .hold_mino_bevel = 2,
 
-  .stats_font = 1,
-  .stats_label_x = 6,
-  .score_time_x_right = 59,
+  .stats_font = 2,
+  .stats_label_x = 1,
+  .score_time_x_right = 54,
 
   // score
-  .score_label_y = 80,
-  .score_y = 93,
+  .score_label_y = 82,
+  .score_y = 95,
 
   // time
-  .time_label_y = 106,
-  .time_y = 119,
+  .time_label_y = 116,
+  .time_y = 129,
 
   // stats
 
   // stats labels
 
-  .goal_label_y = 132,
-  .level_label_y = 145,
+  .goal_label_y = 150,
+  .level_label_y = 184,
+  .goal_y = 163,
+  .level_y = 197,
   .tetris_label_y = 158,
   .tspin_label_y = 171,
   .combo_label_y = 184,
   .tpm_label_y = 197,
   .lpm_label_y = 210,
 
-  .goal_label = "GOL",
-  .level_label = "LVL",
+  .goal_label = "GOAL",
+  .level_label = "LEVEL",
   .tetris_label = "TET",
   .tspin_label = "TSP",
   .combo_label = "REN",
@@ -329,7 +361,7 @@ const DisplayParameters disp_param_240x240 {
   // next minos label
   .next_minos_label_font = 2,
   .next_minos_label_x_center = 208,
-  .next_minos_label_y = 9,
+  .next_minos_label_y = 12,
 
   // next minos box
   .next_minos_box_width = 42,
@@ -353,12 +385,13 @@ const DisplayParameters disp_param_240x240 {
 
   // pause
   .pause_sprite_width = 100,
-  .pause_sprite_height = 88,
+  .pause_sprite_height = 114,
   .pause_sprite_x = 70,
-  .pause_sprite_y = 76,
-  .pause_sprite_title_y_in_sprite = 10,
-  .pause_sprite_resume_y_in_sprite = 36,
-  .pause_sprite_quit_y_in_sprite = 62,
+  .pause_sprite_y = 63,
+  .pause_sprite_title_y_in_sprite = 14,
+  .pause_sprite_resume_y_in_sprite = 48,
+  .pause_sprite_restart_y_in_sprite = 68,
+  .pause_sprite_quit_y_in_sprite = 88,
 
   .yomogi_width = YOMOGI_240X240_WIDTH,
   .yomogi_height = YOMOGI_240X240_HEIGHT,
@@ -380,11 +413,12 @@ class GameRenderer {
     TFT_eSprite stats_sprite;
     TFT_eSprite pause_sprite;
     std::atomic<bool> &running;
+    bool pause_drawn_{false};   // the paused screen's empty board is up
 
     GameRenderer(TripleBuffer &tb, TFT_eSPI &screen, DisplayParameters &dp, std::atomic<bool> &running) :
       tb(tb),
       dp(dp),
-      bgcolor(TFT_BLACK),
+      bgcolor(tetris_colors::kBg),
       screen(screen),
       board_sprite(&screen),
       next_minos_sprite(&screen),
@@ -400,23 +434,18 @@ class GameRenderer {
       /* hold area */
       hold_sprite.createSprite(dp.hold_sprite_width, dp.hold_sprite_height);
       render_square(dp.hold_box_x, dp.hold_box_y, dp.hold_box_width, dp.hold_box_height);
-      render_centered_label("Hold", dp.hold_label_x_center, dp.hold_label_y, dp.hold_label_font);
+      render_header_label("HOLD", dp.hold_label_x_center, dp.hold_label_y);
 
       /* score area */
-      render_left_label("Score", dp.stats_label_x, dp.score_label_y, dp.stats_font);
+      render_stat_label("SCORE", dp.score_label_y);
 
       /* time area */
-      render_left_label("Time", dp.stats_label_x, dp.time_label_y, dp.stats_font);
+      render_stat_label("TIME", dp.time_label_y);
 
-      /* stats labels area */
-      stats_sprite.createSprite(dp.stats_sprite_width, dp.stats_sprite_height);
-      render_left_label(dp.goal_label,   dp.stats_label_x, dp.goal_label_y,   dp.stats_font);
-      render_left_label(dp.level_label,  dp.stats_label_x, dp.level_label_y,  dp.stats_font);
-      render_left_label(dp.tetris_label, dp.stats_label_x, dp.tetris_label_y, dp.stats_font);
-      render_left_label(dp.tspin_label,  dp.stats_label_x, dp.tspin_label_y,  dp.stats_font);
-      render_left_label(dp.combo_label,  dp.stats_label_x, dp.combo_label_y,  dp.stats_font);
-      render_left_label(dp.tpm_label,    dp.stats_label_x, dp.tpm_label_y,    dp.stats_font);
-      render_left_label(dp.lpm_label,    dp.stats_label_x, dp.lpm_label_y,    dp.stats_font);
+      /* stats labels area: lines to go and the level (the rest is on the
+         result screen) */
+      render_stat_label(dp.goal_label.c_str(),  dp.goal_label_y);
+      render_stat_label(dp.level_label.c_str(), dp.level_label_y);
 
       /* board area */
       board_sprite.createSprite(dp.board_sprite_width, dp.board_sprite_height);
@@ -425,7 +454,7 @@ class GameRenderer {
       /* next_minos area */
       next_minos_sprite.createSprite(dp.next_minos_sprite_width, dp.next_minos_sprite_height);
       render_square(dp.next_minos_box_x, dp.next_minos_box_y, dp.next_minos_box_width, dp.next_minos_box_height);
-      render_centered_label("Next", dp.next_minos_label_x_center, dp.next_minos_label_y, dp.next_minos_label_font);
+      render_header_label("NEXT", dp.next_minos_label_x_center, dp.next_minos_label_y);
 
       pause_sprite.createSprite(dp.pause_sprite_width, dp.pause_sprite_height);
 
@@ -444,10 +473,7 @@ class GameRenderer {
      */
 
     void render_square(int top_left_x, int top_left_y, int width, int height) {
-      screen.drawFastHLine(top_left_x,             top_left_y,              width,      TFT_WHITE); // top left to right
-      screen.drawFastHLine(top_left_x,             top_left_y + height - 1, width,      TFT_WHITE); // bottom left to right
-      screen.drawFastVLine(top_left_x,             top_left_y + 1,          height - 2, TFT_WHITE); // top left to down
-      screen.drawFastVLine(top_left_x + width - 1, top_left_y + 1,          height - 2, TFT_WHITE); // top right to down
+      screen.drawRect(top_left_x, top_left_y, width, height, tetris_colors::kFrame);
     }
 
     /* string */
@@ -458,16 +484,65 @@ class GameRenderer {
       screen.drawString(string.c_str(), x, y, font);
     }
 
-    void render_left_label(std::string string, int x, int y, uint8_t font) {
-      screen.setTextColor(TFT_WHITE, bgcolor);
-      screen.setTextDatum(TL_DATUM);
-      screen.drawString(string.c_str(), x, y, font);
+    /* anti-aliased text (tetris_font.h): y is the top of the capitals */
+
+    static const AAGlyph* aa_glyph(const AAFontData& f, char c) {
+      for (int i = 0; i < f.count; i++) if (f.glyphs[i].ch == c) return &f.glyphs[i];
+      return nullptr;
     }
 
-    void render_right_label(std::string string, int x, int y, uint8_t font) {
-      screen.setTextColor(TFT_WHITE, bgcolor);
-      screen.setTextDatum(TR_DATUM);
-      screen.drawString(string.c_str(), x, y, font);
+    static int aa_width(const AAFontData& f, const char* s) {
+      int w = 0;
+      for (; *s; s++) {
+        const AAGlyph* g = aa_glyph(f, *s);
+        w += g ? g->advance : f.cap / 2;  // a character the face lacks: a space
+      }
+      return w;
+    }
+
+    // Each pixel blends fg over bg by its coverage, so the ground under the
+    // text must be bg.
+    static void aa_draw(TFT_eSPI& g, const AAFontData& f, const char* s, int x, int y,
+                        uint16_t fg, uint16_t bg) {
+      uint16_t shade[16];
+      for (int a = 0; a < 16; a++) shade[a] = g.alphaBlend(a * 17, fg, bg);
+      int base = y + f.cap;
+      for (; *s; s++) {
+        const AAGlyph* gl = aa_glyph(f, *s);
+        if (!gl) { x += f.cap / 2; continue; }
+        for (int r = 0; r < gl->h; r++)
+          for (int c = 0; c < gl->w; c++) {
+            int n = r * gl->w + c;
+            uint8_t b = f.bits[gl->offset + n / 2];
+            uint8_t a = (n & 1) ? (b & 0x0f) : (b >> 4);
+            if (a) g.drawPixel(x + gl->x + c, base + gl->y + r, shade[a]);
+          }
+        x += gl->advance;
+      }
+    }
+
+    // The labels (HOLD, NEXT, SCORE...): the built-in 6x8 face in the menu's
+    // dim, as the Tetris menu writes its own (MODE, STARTING LEVEL)
+    void render_header_label(const char* string, int x, int y) {
+      screen.setTextColor(tetris_colors::kLabel, bgcolor);
+      screen.setTextDatum(TC_DATUM);
+      screen.drawString(string, x, y, 1);
+    }
+
+    void render_stat_label(const char* string, int y) {
+      screen.setTextColor(tetris_colors::kLabel, bgcolor);
+      screen.setTextDatum(TL_DATUM);
+      screen.drawString(string, dp.stats_label_x, y, 1);
+    }
+
+    // A stat's value, right-aligned on the column: drawn in a sprite the
+    // column's width, so the last value is wiped without a flicker
+    void render_stat_value(const char* string, int y) {
+      int w = dp.score_time_x_right - dp.stats_label_x;
+      if (!stats_sprite.created()) stats_sprite.createSprite(w, kStatFont.cap + 1);
+      stats_sprite.fillSprite(bgcolor);
+      aa_draw(stats_sprite, kStatFont, string, w - aa_width(kStatFont, string), 0, TFT_WHITE, bgcolor);
+      stats_sprite.pushSprite(dp.stats_label_x, y);
     }
 
     void render_right_label_sprite(TFT_eSprite& sprite, std::string string, int x, int y, uint8_t font) {
@@ -478,8 +553,12 @@ class GameRenderer {
 
     /* minos and blocks */
 
+    // an empty cell: the board's ground, the grid on its right and bottom
     void render_empty_block(TFT_eSprite& sprite, int row, int col, int block_size) {
-      sprite.fillRect(col * block_size, row * block_size, block_size, block_size, bgcolor);
+      int x = col * block_size, y = row * block_size;
+      sprite.fillRect(x, y, block_size, block_size, tetris_colors::kBoardBg);
+      sprite.drawFastVLine(x + block_size - 1, y, block_size, tetris_colors::kGrid);
+      sprite.drawFastHLine(x, y + block_size - 1, block_size - 1, tetris_colors::kGrid);
     }
 
     void render_block(TFT_eSprite& sprite, int row, int col, int x_offset, int y_offset, int block_size, int bevel_size, uint16_t base_color, uint16_t lighter_color, uint16_t darker_color) {
@@ -518,30 +597,80 @@ class GameRenderer {
       }
     }
 
+    // With under 20 lines to go (40 / 150 lines; ENDLESS's 99999 never
+    // gets there), a red line that many rows up from the bottom, and the
+    // number above its left end: clear everything below it and it's done.
+    void render_goal_line(int left) {
+      if (left <= 0 || left >= 20) return;
+      int bs = dp.board_mino_block_size;
+      int y = (20 - left) * bs;   // the top of the row `left` up
+      board_sprite.drawFastHLine(0, y - 2, dp.board_sprite_width, tetris_colors::kGoalGlow);
+      board_sprite.fillRect(0, y - 1, dp.board_sprite_width, 2, tetris_colors::kGoal);
+      board_sprite.drawFastHLine(0, y + 1, dp.board_sprite_width, tetris_colors::kGoalGlow);
+      char n[4];
+      snprintf(n, sizeof(n), "%d", left);
+      board_sprite.setTextSize(1);
+      board_sprite.setTextDatum(BL_DATUM);
+      board_sprite.setTextColor(tetris_colors::kGoalText);
+      board_sprite.drawString(n, 2, y - 3, 1);
+    }
+
+    // Before the start (the countdown): the board drawn bare, the garbage
+    // and the first piece kept back.
+    bool bare_board = false;
+
+    // the board with nothing on it: no minos, no garbage
+    void render_empty_board() {
+      for (int row = 0; row < 20; row++)
+        for (int col = 0; col < 10; col++) render_empty_block(board_sprite, row, col, dp.board_mino_block_size);
+      board_sprite.pushSprite(dp.board_sprite_x, dp.board_sprite_y);
+    }
+
     void render_pause_modal(PauseOption selected) {
-      pause_sprite.fillRect(0, 0, dp.pause_sprite_width, dp.pause_sprite_height, TFT_BLACK);
-      pause_sprite.drawRect(0, 0, dp.pause_sprite_width, dp.pause_sprite_height, TFT_WHITE);
+      pause_sprite.fillRect(0, 0, dp.pause_sprite_width, dp.pause_sprite_height, bgcolor);
+      pause_sprite.drawRect(0, 0, dp.pause_sprite_width, dp.pause_sprite_height, tetris_colors::kFrame);
 
-      pause_sprite.setTextColor(TFT_WHITE, TFT_BLACK);
+      // the Tetris menu's look: the built-in 6x8 face, the title doubled,
+      // the chosen item in the accent behind a ">"
       pause_sprite.setTextDatum(TC_DATUM);
-      pause_sprite.drawString("PAUSE", dp.pause_sprite_width / 2, dp.pause_sprite_title_y_in_sprite, 2);
+      pause_sprite.setTextColor(tetris_colors::kTitle, bgcolor);
+      pause_sprite.setTextSize(2);
+      pause_sprite.drawString("PAUSE", dp.pause_sprite_width / 2, dp.pause_sprite_title_y_in_sprite, 1);
+      pause_sprite.setTextSize(1);
 
-      uint16_t resume_color = (selected == PauseOption::RESUME) ? TFT_YELLOW : TFT_WHITE;
-      uint16_t quit_color    = (selected == PauseOption::QUIT) ? TFT_YELLOW : TFT_WHITE;
-
-      pause_sprite.setTextColor(resume_color, TFT_BLACK);
-      pause_sprite.drawString("Resume", dp.pause_sprite_width / 2, dp.pause_sprite_resume_y_in_sprite, 2);
-
-      pause_sprite.setTextColor(quit_color, TFT_BLACK);
-      pause_sprite.drawString("Quit to Menu", dp.pause_sprite_width / 2, dp.pause_sprite_quit_y_in_sprite, 2);
+      struct { const char* label; int y; PauseOption option; } items[] = {
+        {"RESUME",       dp.pause_sprite_resume_y_in_sprite,  PauseOption::RESUME},
+        {"RESTART",      dp.pause_sprite_restart_y_in_sprite, PauseOption::RESTART},
+        {"QUIT TO MENU", dp.pause_sprite_quit_y_in_sprite,    PauseOption::QUIT},
+      };
+      pause_sprite.setTextDatum(TL_DATUM);
+      for (const auto& it : items) {
+        bool on = it.option == selected;
+        pause_sprite.setTextColor(on ? tetris_colors::kAccent : tetris_colors::kLabel, bgcolor);
+        if (on) pause_sprite.drawString(">", 8, it.y, 1);
+        pause_sprite.drawString(it.label, 18, it.y, 1);
+      }
 
       pause_sprite.pushSprite(dp.pause_sprite_x, dp.pause_sprite_y);
     }
 
     void render_from_snapshot(const GameSnapshot& snap) {
       if (snap.is_paused) {
+        // the minos hidden (the board empty, HOLD and NEXT blank), so a
+        // pause isn't time to plan, and the menu over them. The empty
+        // board is pushed once: pushed every frame, it would flash over
+        // the menu.
+        if (!pause_drawn_) {
+          pause_drawn_ = true;
+          render_empty_board();
+          hold_sprite.fillSprite(bgcolor);
+          hold_sprite.pushSprite(dp.hold_sprite_x, dp.hold_sprite_y);
+          next_minos_sprite.fillSprite(bgcolor);
+          next_minos_sprite.pushSprite(dp.next_minos_sprite_x, dp.next_minos_sprite_y);
+        }
         render_pause_modal(snap.pause_selected);
       } else {
+        pause_drawn_ = false;
         // hold
         hold_sprite.fillSprite(bgcolor);
         if (snap.has_hold_mino) {
@@ -554,7 +683,7 @@ class GameRenderer {
         }
 
         // score
-        render_right_label(std::to_string(snap.score), dp.score_time_x_right, dp.score_y, dp.stats_font);
+        render_stat_value(std::to_string(snap.score).c_str(), dp.score_y);
 
         /* time */
         int minutes = snap.elapsed_ms / (1000 * 60);
@@ -562,40 +691,35 @@ class GameRenderer {
         int centis  = (snap.elapsed_ms % 1000) / 10;
         char time_str[9];
         snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", minutes, seconds, centis);
-        render_right_label(time_str, dp.score_time_x_right, dp.time_y, dp.stats_font);
+        render_stat_value(time_str, dp.time_y);
 
         /* stats */
-        stats_sprite.fillRect(0, 0, dp.stats_sprite_width, dp.stats_sprite_height, bgcolor);
-        char tpm_str[6], lpm_str[6];
-        snprintf(tpm_str, sizeof(tpm_str), "%.1f", snap.tpm);
-        snprintf(lpm_str, sizeof(lpm_str), "%.1f", snap.lpm);
 
-        render_right_label_sprite(stats_sprite, std::to_string(snap.goal),                          dp.stats_x_right_in_sprite, dp.goal_y_in_sprite,   dp.stats_font);
-        render_right_label_sprite(stats_sprite, std::to_string(snap.level),                         dp.stats_x_right_in_sprite, dp.level_y_in_sprite,  dp.stats_font);
-        render_right_label_sprite(stats_sprite, std::to_string(snap.tetris_count),                  dp.stats_x_right_in_sprite, dp.tetris_y_in_sprite, dp.stats_font);
-        render_right_label_sprite(stats_sprite, std::to_string(snap.tspins),                        dp.stats_x_right_in_sprite, dp.tspin_y_in_sprite,  dp.stats_font);
-        render_right_label_sprite(stats_sprite, std::to_string(snap.combos < 0 ? 0 : snap.combos),  dp.stats_x_right_in_sprite, dp.combo_y_in_sprite,  dp.stats_font);
-        render_right_label_sprite(stats_sprite, tpm_str,                                            dp.stats_x_right_in_sprite, dp.tpm_y_in_sprite,    dp.stats_font);
-        render_right_label_sprite(stats_sprite, lpm_str,                                            dp.stats_x_right_in_sprite, dp.lpm_y_in_sprite,    dp.stats_font);
-        stats_sprite.pushSprite(dp.stats_sprite_x, dp.stats_sprite_y);
+        render_stat_value(std::to_string(snap.goal).c_str(),  dp.goal_y);
+        render_stat_value(std::to_string(snap.level).c_str(), dp.level_y);
 
         /* board */
-        board_sprite.fillSprite(bgcolor);
-        for (int row = 0; row < 20; row++) {
-          for (int col = 0; col < 10; col++) {
-            if (!snap.blocks[row][col].has_value()) {
-              render_empty_block(board_sprite, row, col, dp.board_mino_block_size);
-            } else {
-              auto& c = *snap.blocks[row][col];
-              render_block(board_sprite, row, col, 0, 0, dp.board_mino_block_size, dp.board_mino_bevel, c.base, c.lighter, c.darker);
+        if (bare_board) {
+          render_empty_board();
+        } else {
+          board_sprite.fillSprite(bgcolor);
+          for (int row = 0; row < 20; row++) {
+            for (int col = 0; col < 10; col++) {
+              if (!snap.blocks[row][col].has_value()) {
+                render_empty_block(board_sprite, row, col, dp.board_mino_block_size);
+              } else {
+                auto& c = *snap.blocks[row][col];
+                render_block(board_sprite, row, col, 0, 0, dp.board_mino_block_size, dp.board_mino_bevel, c.base, c.lighter, c.darker);
+              }
             }
           }
+          if (snap.has_cur_mino) {
+            render_ghost_from_data(snap.cur_mino_block_pos, snap.cur_mino_color.base, snap.hard_drop_distance);
+            render_mino_data_on_sprite(board_sprite, snap.cur_mino_block_pos, snap.cur_mino_color, 0, 0, dp.board_mino_block_size, dp.board_mino_bevel);
+          }
+          render_goal_line(snap.goal);
+          board_sprite.pushSprite(dp.board_sprite_x, dp.board_sprite_y);
         }
-        if (snap.has_cur_mino) {
-          render_ghost_from_data(snap.cur_mino_block_pos, snap.cur_mino_color.base, snap.hard_drop_distance);
-          render_mino_data_on_sprite(board_sprite, snap.cur_mino_block_pos, snap.cur_mino_color, 0, 0, dp.board_mino_block_size, dp.board_mino_bevel);
-        }
-        board_sprite.pushSprite(dp.board_sprite_x, dp.board_sprite_y);
 
         next_minos_sprite.fillSprite(bgcolor);
         for (int i = 0; i < 6; i++) {

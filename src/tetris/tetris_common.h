@@ -9,7 +9,7 @@
 #include <Arduino.h>
 
 enum class PauseOption {
-  RESUME, QUIT
+  RESUME, RESTART, QUIT
 };
 
 struct BlockColor {
@@ -433,7 +433,8 @@ enum class GameMode {
 };
 
 enum class GameResultCode {
-  Cancel, Clear, Fail
+  Cancel, Clear, Fail,
+  Restart   // from the pause menu: the same settings again, nothing recorded
 };
 
 class GameResult {
