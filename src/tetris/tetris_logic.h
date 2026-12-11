@@ -465,13 +465,14 @@ class GameLogic {
         bool restarted = false;
         bool cleared = false;
 
-        if (btns.START && !prev_input.START) {
-          if (!paused) {
-            paused = true;
-            pause_selected = PauseOption::RESUME;
-            sound.stop_bgm();
-            sound.sound_pause();
-          }
+        bool start_pressed = btns.START && !prev_input.START;
+        bool just_paused = false;
+        if (start_pressed && !paused) {
+          paused = true;
+          just_paused = true;
+          pause_selected = PauseOption::RESUME;
+          sound.stop_bgm();
+          sound.sound_pause();
         }
 
         if (paused) {
@@ -482,8 +483,9 @@ class GameLogic {
             pause_selected = (PauseOption)(((int)pause_selected + d + 3) % 3);
           }
 
-          // A takes the chosen item; B resumes whatever is chosen
-          bool resume = btns.B && !prev_input.B;
+          // A takes the chosen item; B or START again resumes whatever is
+          // chosen
+          bool resume = (btns.B && !prev_input.B) || (start_pressed && !just_paused);
           if (btns.A && !prev_input.A) {
             if (pause_selected == PauseOption::QUIT) {
               sound.sound_cancel();

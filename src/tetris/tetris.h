@@ -377,15 +377,66 @@ class TetrisScene : public Scene {
       play_->prepare();
       countdown_started_ = millis();
       countdown_step_drawn_ = -1;
+      countdown_paused_ = false;
+      countdown_resumed_ = false;
+      prev_ = ctx.buttons.get();
       state_ = State::COUNTDOWN;
     }
 
+    // START during the count: the game's pause menu, run here (the game's
+    // task isn't going yet). RESUME goes on with the count where it was.
+    bool countdown_paused_{false};
+    PauseOption countdown_pause_sel_{PauseOption::RESUME};
+    unsigned long countdown_paused_at_{0};
+    bool countdown_resumed_{false};   // the step drawn again, without its sound
+
     void tick_countdown(Context& ctx) {
+      input::ButtonState btns = ctx.buttons.get();
+      bool start = btns.START && !prev_.START, a = btns.A && !prev_.A, b = btns.B && !prev_.B;
+      int d = (btns.DOWN && !prev_.DOWN) - (btns.UP && !prev_.UP);
+      prev_ = btns;
+
+      if (!countdown_paused_ && start) {
+        countdown_paused_ = true;
+        countdown_paused_at_ = millis();
+        countdown_pause_sel_ = PauseOption::RESUME;
+        sound_->sound_pause();
+        play_->renderer.render_pause_ground();
+        play_->renderer.render_pause_modal(countdown_pause_sel_);
+        return;
+      }
+      if (countdown_paused_) {
+        if (d != 0) {
+          sound_->sound_cursor();
+          countdown_pause_sel_ = (PauseOption)(((int)countdown_pause_sel_ + d + 3) % 3);
+          play_->renderer.render_pause_modal(countdown_pause_sel_);
+        }
+        PauseOption chosen = (b || start) ? PauseOption::RESUME : countdown_pause_sel_;
+        if (!a && !b && !start) return;
+        if (chosen == PauseOption::RESUME) {
+          sound_->sound_resume();
+          countdown_paused_ = false;
+          play_->render_frame();   // the frames, NEXT, the bare board again
+          countdown_started_ += millis() - countdown_paused_at_;
+          countdown_step_drawn_ = -1;   // the name and the digit drawn again below
+          countdown_resumed_ = true;
+          return;
+        }
+        sound_->sound_cancel();
+        delete play_;
+        play_ = nullptr;
+        if (chosen == PauseOption::RESTART) enter_countdown(ctx);
+        else enter_menu(ctx);
+        return;
+      }
+
       int step = (int)((millis() - countdown_started_) / 700); // 0,1,2 -> 3 == done
       if (step >= 3) { enter_playing(ctx); return; }
       if (step != countdown_step_drawn_) {
+        bool full = countdown_step_drawn_ < 0;   // the start, or after a pause
         countdown_step_drawn_ = step;
-        sound_->sound_countdown();
+        if (!countdown_resumed_) sound_->sound_countdown();
+        countdown_resumed_ = false;
         const char* s = (step == 0) ? "3" : (step == 1) ? "2" : "1";
         TFT_eSprite& board = play_->renderer.board_sprite;
         int bw = dp_.board_sprite_width, bh = dp_.board_sprite_height;
@@ -393,7 +444,7 @@ class TetrisScene : public Scene {
         TFT_eSPI& g = ctx.screen;
         g.setTextSize(1);
         g.setTextDatum(MC_DATUM);
-        if (step == 0) {
+        if (full) {
           // the mode's name once (over a bare board: the garbage comes in
           // with the start, under the name it was hard to read): wiped and
           // drawn again each step, it flickered

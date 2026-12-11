@@ -626,6 +626,15 @@ class GameRenderer {
       board_sprite.pushSprite(dp.board_sprite_x, dp.board_sprite_y);
     }
 
+    // under the pause menu: the board empty, HOLD and NEXT blank
+    void render_pause_ground() {
+      render_empty_board();
+      hold_sprite.fillSprite(bgcolor);
+      hold_sprite.pushSprite(dp.hold_sprite_x, dp.hold_sprite_y);
+      next_minos_sprite.fillSprite(bgcolor);
+      next_minos_sprite.pushSprite(dp.next_minos_sprite_x, dp.next_minos_sprite_y);
+    }
+
     void render_pause_modal(PauseOption selected) {
       pause_sprite.fillRect(0, 0, dp.pause_sprite_width, dp.pause_sprite_height, bgcolor);
       pause_sprite.drawRect(0, 0, dp.pause_sprite_width, dp.pause_sprite_height, tetris_colors::kFrame);
@@ -662,11 +671,7 @@ class GameRenderer {
         // the menu.
         if (!pause_drawn_) {
           pause_drawn_ = true;
-          render_empty_board();
-          hold_sprite.fillSprite(bgcolor);
-          hold_sprite.pushSprite(dp.hold_sprite_x, dp.hold_sprite_y);
-          next_minos_sprite.fillSprite(bgcolor);
-          next_minos_sprite.pushSprite(dp.next_minos_sprite_x, dp.next_minos_sprite_y);
+          render_pause_ground();
         }
         render_pause_modal(snap.pause_selected);
       } else {
