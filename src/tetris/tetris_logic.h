@@ -482,6 +482,8 @@ class GameLogic {
             pause_selected = (PauseOption)(((int)pause_selected + d + 3) % 3);
           }
 
+          // A takes the chosen item; B resumes whatever is chosen
+          bool resume = btns.B && !prev_input.B;
           if (btns.A && !prev_input.A) {
             if (pause_selected == PauseOption::QUIT) {
               sound.sound_cancel();
@@ -490,11 +492,14 @@ class GameLogic {
               sound.sound_cancel();
               restarted = true;
             } else {
-              sound.sound_resume();
-              paused = false;
-              free_fall_timer = now;
-              sound.start_bgm();
+              resume = true;
             }
+          }
+          if (resume && !quitted && !restarted) {
+            sound.sound_resume();
+            paused = false;
+            free_fall_timer = now;
+            sound.start_bgm();
           }
         } else {
           // pop mino if needed
