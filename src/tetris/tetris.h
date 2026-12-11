@@ -13,6 +13,8 @@
 #include <input.h>
 #include <audio.h>
 
+#include <volume_overlay.h>
+
 #include "../board.h"
 #include "../menu_ui.h"
 #include "../scene.h"
@@ -86,8 +88,14 @@ class TetrisScene : public Scene {
         case State::PLAYING:   tick_playing(ctx);   break;
         case State::RESULT:    tick_result(ctx);    break;
       }
+      if (state_ != State::MENU) tick_volume(ctx);
+      else volume_ticking_ = false;
       return this;
     }
+
+    // Out of the menu the volume bar is the game's: at the screen area's
+    // left edge, outside the 240x240 viewport the shell's would be drawn in.
+    bool owns_overlay() override { return state_ != State::MENU; }
 
     // The game draws from the shell's task, inside its 240x240 viewport:
     // the shell can draw the battery badge beside it. The setup screen has
@@ -96,6 +104,7 @@ class TetrisScene : public Scene {
     uint16_t overlay_bg() override { return state_ == State::MENU ? ui::theme(ui::Sys::Tetris).screen : tetris_colors::kBg; }
 
     void exit(Context& ctx) override {
+      delete volume_; volume_ = nullptr;
       if (panel_) { panel_->deleteSprite(); delete panel_; panel_ = nullptr; }
       if (row_) { row_->deleteSprite(); delete row_; row_ = nullptr; }
       delete play_; play_ = nullptr;
@@ -109,6 +118,17 @@ class TetrisScene : public Scene {
 
   private:
     enum class State { MENU, COUNTDOWN, PLAYING, RESULT };
+
+    volui::VolumeOverlay* volume_{nullptr};
+    bool volume_ticking_{false};   // ticked last tick (out of the menu)
+    void tick_volume(Context& ctx) {
+      if (!volume_) volume_ = new volui::VolumeOverlay(ctx.audio, 50, 10, 2, 230);
+      if (!volume_ticking_) volume_->sync();   // the menu's bar showed the changes till now
+      volume_ticking_ = true;
+      screen_area::use(ctx.screen);
+      volume_->tick(ctx.screen, tetris_colors::kBg);
+      set_game_viewport(ctx.screen);
+    }
 
     static constexpr int kLayoutW = 240, kLayoutH = 240;
 
@@ -147,6 +167,10 @@ class TetrisScene : public Scene {
       screen_area::use(s);
       if (state_ == State::MENU) s.fillScreen(tetris_colors::kBg);
       else s.fillRect(0, 0, tetris_colors::kAreaW, SCREEN_H, tetris_colors::kBg);
+      set_game_viewport(s);
+    }
+
+    void set_game_viewport(TFT_eSPI& s) {
       screen_area::set(s, (SCREEN_W - kLayoutW) / 2, (SCREEN_H - kLayoutH) / 2, kLayoutW, kLayoutH);
     }
 

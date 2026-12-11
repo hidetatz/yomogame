@@ -25,6 +25,11 @@ class VolumeOverlay {
       else if (shown) { tft.fillRect(x, y, width, height, clear_color); shown = false; }
     }
 
+    // Take the volume as it is now without showing it: for an overlay that
+    // wasn't ticked for a while (another one was drawing), so a change made
+    // meanwhile doesn't pop it up later.
+    void sync() { last_seq = audio.volume_generation(); }
+
   private:
     audio::Audio& audio;
 

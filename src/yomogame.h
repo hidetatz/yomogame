@@ -353,7 +353,10 @@ class MainLoop {
       unsigned long last_poll = millis();
       for (;;) {
         Scene* next = cur->tick(ctx_);
-        if (!cur->owns_overlay()) overlay_.tick(ctx_.screen, cur->overlay_bg());
+        bool shell_overlay = !cur->owns_overlay();
+        if (shell_overlay && !shell_overlay_) overlay_.sync();   // a scene's own bar was showing changes
+        shell_overlay_ = shell_overlay;
+        if (shell_overlay) overlay_.tick(ctx_.screen, cur->overlay_bg());
         // (re)drawn when a scene starts wanting it (a game after its setup
         // screen, which may have painted over the spot)
         bool want_battery = cur->shell_draws_battery();
@@ -406,6 +409,7 @@ class MainLoop {
     }
     volui::VolumeOverlay overlay_;
     volui::VolumeOverlay game_overlay_;
+    bool shell_overlay_{true};   // last tick, the shell's overlay was the one drawn
     Context ctx_;
 
 #ifdef BATTERY_LOG
