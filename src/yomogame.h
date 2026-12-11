@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <LittleFS.h>
+#include <SD.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -362,6 +363,9 @@ class MainLoop {
         if (millis() - last_poll >= kPowerPollMs) {
           last_poll = millis();
           power_.poll();
+#ifdef BATTERY_LOG
+          battery_log(nullptr);
+#endif
           if (power_.low_battery_shutdown_due()) shutdown_low_battery();
         }
 
@@ -399,12 +403,48 @@ class MainLoop {
     volui::VolumeOverlay overlay_;
     Context ctx_;
 
+#ifdef BATTERY_LOG
+    // Battery measurement (env:v2-batlog): every 10s, a line to SD
+    // /batlog.csv (once a scene has mounted the card) and to Serial:
+    //   ms,battery_mv,sys_mv,charge_ma,chrg_stat,usb,percent
+    // Each boot starts with a "# boot" line; note (if any) goes in as is.
+    unsigned long batlog_last_{0};
+    bool batlog_booted_{false};
+    void battery_log(const char* note) {
+      if (!note && batlog_last_ && millis() - batlog_last_ < 10000) return;
+      power::Status st = power_.status();
+      if (!st.valid) return;
+      char line[96];
+      if (note) snprintf(line, sizeof(line), "%s\n", note);
+      else snprintf(line, sizeof(line), "%lu,%d,%d,%d,%d,%d,%d\n", millis(), st.battery_mv, st.sys_mv, st.charge_ma,
+                    st.chrg_stat, st.usb_power, st.percent);
+      Serial.printf("[batlog] %s", line);
+      if (!note) batlog_last_ = millis();
+      if (SD.cardType() == CARD_NONE) return;   // not mounted yet
+      File f = SD.open("/batlog.csv", FILE_APPEND);
+      if (!f) return;
+      if (!batlog_booted_) {
+        batlog_booted_ = true;
+        f.printf("# boot reset_reason=%d\n", (int)esp_reset_reason());
+      }
+      f.print(line);
+      Serial.printf("[batlog] /batlog.csv: %u bytes\n", (unsigned)f.size());
+      f.close();   // on SD now: the battery may run out any time
+    }
+#endif
+
     // The battery is nearly flat and USB isn't in: cut it off (ship mode)
-    // before the pack's own protection does at 2.5-3.0V. Emulator tasks may
-    // still be drawing, so the message is best-effort. Plugging in USB powers
-    // the device back up.
+    // before the pack's own protection does at 2.5-3.0V. Ship mode is armed
+    // first, with the charger's own delay, so the cut-off happens even if
+    // this chip browns out or resets while showing the message. Emulator
+    // tasks may still be drawing, so the message is best-effort. Plugging in
+    // USB powers the device back up.
     void shutdown_low_battery() {
       Serial.printf("[power] low battery (%dmV), shutting down\n", power_.status().battery_mv);
+      power_.enter_ship_mode(true);
+#ifdef BATTERY_LOG
+      battery_log("# low battery shutdown");
+#endif
       TFT_eSPI& s = ctx_.screen;
       screen_area::use(s);
       s.fillScreen(TFT_BLACK);
@@ -414,7 +454,7 @@ class MainLoop {
       s.setTextColor(TFT_WHITE, TFT_BLACK);
       s.drawString("Connect USB to charge", SCREEN_W / 2, SCREEN_H / 2 + 20, 2);
       delay(3000);
-      power_.enter_ship_mode();
+      power_.enter_ship_mode();   // now, rather than in 10-15s
       // Only reached if the ship-mode write failed.
       for (;;) delay(1000);
     }

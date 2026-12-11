@@ -8,15 +8,19 @@
 
 namespace power {
 
-// Battery voltage -> percentage, interpolated over a generic 1S LiPo
-// (LiCoO2) resting-voltage curve. The EEMB LP103454 datasheet has no
-// discharge curve; this table matches its air-shipment voltage (3.72-3.78V,
-// i.e. <=30%). 0% is the low-battery shutdown voltage (Power::kShutdownMv),
-// not the cell's 2.75V cut-off. Reads high while charging.
+// Battery voltage -> percentage. Measured on this device (EEMB LP103454,
+// 2000mAh): a full charge running Super Mario World on battery, BATV every
+// 10s; each point is the share of that 12.7h run left once the reading first
+// fell to the voltage. So the curve is for a running device (SNES load); the
+// menus draw less and read a little higher. 0% is the low-battery shutdown
+// (Power::kShutdownMv), with about 8 minutes of play still left in the cell.
+// Reads high while charging.
 inline int percent_from_mv(int mv) {
   static constexpr struct { int mv, pct; } kCurve[] = {
-    {3300, 0}, {3610, 5}, {3690, 10}, {3730, 20}, {3770, 30}, {3800, 40},
-    {3840, 50}, {3870, 60}, {3980, 75}, {4080, 85}, {4200, 100},
+    {3560, 0}, {3600, 1}, {3640, 2}, {3680, 10}, {3700, 15}, {3720, 19},
+    {3740, 25}, {3760, 31}, {3780, 37}, {3800, 45}, {3820, 51}, {3840, 56},
+    {3860, 61}, {3880, 65}, {3900, 68}, {3940, 73}, {3980, 80}, {4020, 85},
+    {4060, 90}, {4100, 95}, {4140, 100},
   };
   constexpr int n = sizeof(kCurve) / sizeof(kCurve[0]);
   if (mv <= kCurve[0].mv) return 0;
@@ -32,10 +36,14 @@ inline int percent_from_mv(int mv) {
 
 struct Status {
   bool valid{false};       // false until the first successful read
-  int battery_mv{0};
-  int percent{0};
+  int battery_mv{0};       // this poll's reading
+  int percent{0};          // for display: see Power::update_percent()
   bool usb_power{false};
   bool charging{false};
+  // raw, for logging (BATTERY_LOG)
+  int sys_mv{0};           // REG0F: the system rail
+  int charge_ma{0};        // REG12: charge current (0 on battery)
+  int chrg_stat{0};        // REG0B CHRG_STAT: 0 not charging, 1 pre, 2 fast, 3 done
 };
 
 // BQ25895 charger (U2) over I2C. Register settings and the reasons for them
@@ -73,16 +81,22 @@ class Power {
 
       log_faults();
 
-      uint8_t batv, stat;
+      uint8_t batv, stat, sysv, ichgr;
       if (read(kRegBatv, batv) && read(kRegStatus, stat)) {
+        if (read(kRegSysv, sysv)) status_.sys_mv = 2304 + (sysv & 0x7F) * 20;
+        if (read(kRegIchgr, ichgr)) status_.charge_ma = (ichgr & 0x7F) * 50;
         // REG0E BATV[6:0]: 2.304V + 20mV/LSB (from the conversion started
         // last poll; one-shot conversions take well under a second).
+        // Reads 0 (2.304V) when the ADC has nothing for us: seen once the
+        // battery is down to about 3.50V on battery, where it stays even
+        // after a reboot. That is below kShutdownMv, so it counts as low.
         status_.battery_mv = 2304 + (batv & 0x7F) * 20;
-        status_.percent = percent_from_mv(status_.battery_mv);
         // REG0B: VBUS_STAT[7:5], CHRG_STAT[4:3], PG_STAT[2]
         status_.usb_power = (stat >> 2) & 1;
         uint8_t chrg = (stat >> 3) & 0x3;
         status_.charging = chrg == 1 || chrg == 2;   // pre-charge / fast charge
+        status_.chrg_stat = chrg;
+        update_percent();
         status_.valid = true;
 
         if (stat != last_stat_) {
@@ -109,11 +123,14 @@ class Power {
     // Disconnect the battery (BATFET off). Everything powers down, including
     // with the power switch ON; plugging in USB turns the BATFET back on.
     // Long-term storage should use this too (design_v2.md sec 1.4/1.6).
-    void enter_ship_mode() {
+    // delayed: the charger cuts off by itself 10-15s later (tSM_DLY), so it
+    // happens even if this chip resets or hangs in the meantime.
+    void enter_ship_mode(bool delayed = false) {
       if (!present_) return;
       uint8_t v;
       if (!read(kRegMisc, v)) return;
-      v &= ~kBatfetDly;   // turn off immediately
+      if (delayed) v |= kBatfetDly;
+      else v &= ~kBatfetDly;
       v |= kBatfetDis;
       write(kRegMisc, v);
     }
@@ -129,6 +146,8 @@ class Power {
     static constexpr uint8_t kRegStatus   = 0x0B;
     static constexpr uint8_t kRegFault    = 0x0C; // WATCHDOG[7] BOOST[6] CHRG[5:4] BAT[3] NTC[2:0]
     static constexpr uint8_t kRegBatv     = 0x0E;
+    static constexpr uint8_t kRegSysv     = 0x0F; // SYSV[6:0]: 2.304V + 20mV/LSB
+    static constexpr uint8_t kRegIchgr    = 0x12; // ICHGR[6:0]: 50mA/LSB
     static constexpr uint8_t kRegPartInfo = 0x14;
 
     static constexpr uint8_t kConvStart  = 1 << 7;
@@ -144,7 +163,9 @@ class Power {
     // limit at about 1.36A anyway.
     static constexpr int kIinlimMa = 1500;
 
-    static constexpr int kShutdownMv = 3300;
+    // Measured: under SNES load the reading is 3.56V with ~8 minutes left,
+    // and the charger's ADC stops reporting at about 3.50V.
+    static constexpr int kShutdownMv = 3560;
     static constexpr int kShutdownPolls = 3;
 
     bool present_{false};
@@ -152,6 +173,30 @@ class Power {
     uint8_t last_stat_{0xFF};
     uint8_t last_fault_{0};
     int low_count_{0};
+    int avg_mv16_{0};      // smoothed battery_mv, x16; 0 = start over
+    bool was_usb_{false};
+
+    // The percentage shown:
+    //  - USB in: 100 once the charger says the charge is done (CHRG_STAT=3,
+    //    which it keeps until it recharges at ~4.1V), else from the voltage,
+    //    which reads high while charging, capped at 99.
+    //  - On battery: from the voltage smoothed over ~30s (speaker peaks and
+    //    20mV steps), and never going up: the cell recovers a little when
+    //    the load drops (a menu after a game), which would look like charging.
+    //    Starts from what USB showed, so unplugging at 100 comes down gently.
+    void update_percent() {
+      int mv = status_.battery_mv;
+      if (status_.usb_power) {
+        avg_mv16_ = 0;
+        status_.percent = status_.chrg_stat == 3 ? 100 : min(percent_from_mv(mv), 99);
+      } else {
+        if (avg_mv16_ == 0 || was_usb_) avg_mv16_ = mv * 16;
+        avg_mv16_ += mv - avg_mv16_ / 16;   // EMA, 1/16 per 3s poll
+        int p = percent_from_mv(avg_mv16_ / 16);
+        status_.percent = status_.valid ? min(p, status_.percent) : p;
+      }
+      was_usb_ = status_.usb_power;
+    }
 
     void apply_settings() {
       // REG07: WATCHDOG=00 (disabled). Otherwise the charger reverts ICHG etc.
