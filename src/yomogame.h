@@ -337,7 +337,8 @@ class MainLoop {
   public:
     MainLoop(TFT_eSPI& screen, audio::Audio& audio, input::Buttons& buttons) :
       overlay_(audio, 50, 10, 5, 230),
-      ctx_{screen, audio, buttons, overlay_, power_} {}
+      game_overlay_(audio, kGameVolumeW, kGameVolumeH, kGameVolumeX, kGameVolumeY),
+      ctx_{screen, audio, buttons, overlay_, game_overlay_, power_} {}
 
     void run() {
       power_.begin();
@@ -358,7 +359,10 @@ class MainLoop {
         bool want_battery = cur->shell_draws_battery();
         if (want_battery && !shell_battery_) game_battery_.invalidate();
         shell_battery_ = want_battery;
-        if (want_battery) draw_game_battery();
+        if (want_battery) {
+          game_battery_.set_background(cur->overlay_bg());   // the scene's ground around it
+          draw_game_battery();
+        }
 
         if (millis() - last_poll >= kPowerPollMs) {
           last_poll = millis();
@@ -401,6 +405,7 @@ class MainLoop {
       s.setViewport(vx, vy, vw, vh, vd);
     }
     volui::VolumeOverlay overlay_;
+    volui::VolumeOverlay game_overlay_;
     Context ctx_;
 
 #ifdef BATTERY_LOG

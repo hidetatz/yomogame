@@ -1134,7 +1134,8 @@ class SnesScene : public Scene {
     // after the volume changes (as the shell's overlay elsewhere, which
     // can't draw here: the LCD is on spi_master while a game runs). Filled
     // from the bottom.
-    static constexpr int kVolX = 10, kVolY = 60, kVolW = 12, kVolH = 170;   // 12x170x2 fits a DMA buffer
+    // the games' place (battery_badge.h); 9x160x2 fits a DMA buffer
+    static constexpr int kVolX = kGameVolumeX, kVolY = kGameVolumeY, kVolW = kGameVolumeW, kVolH = kGameVolumeH;
     uint32_t vol_seq_{0}, vol_until_{0};
     int vol_drawn_{-1};   // level shown, -1: hidden
 

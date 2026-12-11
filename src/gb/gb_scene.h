@@ -48,7 +48,7 @@ class GbScene : public Scene {
     void enter(Context& ctx) override {
       g_active_gb = this;
       screen_  = &ctx.screen;
-      overlay_ = &ctx.overlay;
+      overlay_ = &ctx.game_overlay;
       buttons_ = &ctx.buttons;
       audio_   = &ctx.audio;
 

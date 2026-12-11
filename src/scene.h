@@ -15,6 +15,7 @@ struct Context {
   audio::Audio& audio;
   input::Buttons& buttons;
   volui::VolumeOverlay& overlay;   // shell-owned; most scenes ignore it
+  volui::VolumeOverlay& game_overlay;   // the games' (upright, right of the picture)
   power::Power& power;             // polled by the shell; scenes only read status()
 };
 

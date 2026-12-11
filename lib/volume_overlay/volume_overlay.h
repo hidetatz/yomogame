@@ -43,8 +43,13 @@ class VolumeOverlay {
       int vol = audio.current_volume();
       sprite->fillSprite(TFT_DARKGREY);
       sprite->drawRect(0, 0, width, height, TFT_LIGHTGREY);
-      int filled = (width - 4) * vol / max;
-      sprite->fillRect(2, 2, filled, height - 4, TFT_BLUE);
+      if (height > width) {   // upright: filled from the bottom
+        int filled = (height - 4) * vol / max;
+        sprite->fillRect(2, height - 2 - filled, width - 4, filled, TFT_BLUE);
+      } else {
+        int filled = (width - 4) * vol / max;
+        sprite->fillRect(2, 2, filled, height - 4, TFT_BLUE);
+      }
       sprite->pushSprite(x, y);
     }
 };

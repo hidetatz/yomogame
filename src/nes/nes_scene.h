@@ -42,7 +42,7 @@ class NesScene : public Scene {
     void enter(Context& ctx) override {
       g_active_nes = this;
       screen_  = &ctx.screen;
-      overlay_ = &ctx.overlay;
+      overlay_ = &ctx.game_overlay;
       nes_bind_buttons(&ctx.buttons);
 
       ctx.screen.fillScreen(TFT_BLACK);

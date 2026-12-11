@@ -114,6 +114,9 @@ class BatteryBadge {
 // picture (SNES, NES), 2px from it; the GB and Tetris (240 wide) leave it
 // free too.
 static constexpr int kGameBatteryX = SCREEN_W - 11, kGameBatteryY = 4;
+// The games' volume bar: upright, in the same column, under the battery
+// (and GB's LINK mark, y 32-63).
+static constexpr int kGameVolumeX = kGameBatteryX, kGameVolumeY = 70, kGameVolumeW = 9, kGameVolumeH = 160;
 
 // For scenes drawing through TFT_eSPI: redraw the games' badge if needed.
 inline void push_game_battery(BatteryBadge& badge, TFT_eSPI& tft, const power::Status& st, bool force = false) {
