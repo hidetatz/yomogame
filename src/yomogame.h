@@ -21,6 +21,7 @@
 #include "scene.h"
 #include "screen_area.h"
 #include "tetris/tetris.h"
+#include "samegame/samegame.h"
 #include "nes/nes_scene.h"
 #include "gb/gb_scene.h"
 #include "snes/snes_scene.h"
@@ -64,6 +65,7 @@ class SelectScene : public Scene {
         last_selected_ = selected_;
         ui::Sys sys = (ui::Sys)selected_;
         if      (sys == ui::Sys::Tetris) next = new tetris::TetrisScene();
+        else if (sys == ui::Sys::SameGame) next = new samegame::SameGameScene();
         else if (sys == ui::Sys::Nes)    next = new nes::NesScene();
         else if (sys == ui::Sys::Gb)     next = new gb::GbScene();
         else                             next = new snes::SnesScene();
@@ -238,7 +240,7 @@ class BootScene : public Scene {
 
     TFT_eSprite* cat_{nullptr};
     TFT_eSprite* word_{nullptr};
-    int line_drawn_{0}, open_drawn_{0}, cat_drawn_{-100}, word_key_{-1}, bars_drawn_[4]{};
+    int line_drawn_{0}, open_drawn_{0}, cat_drawn_{-100}, word_key_{-1}, bars_drawn_[ui::kSysCount]{};
 
     void animate(TFT_eSPI& s, uint32_t t) {
       // 1. a white line across the middle (0-80ms), then the ground opening
@@ -280,10 +282,10 @@ class BootScene : public Scene {
         if (key != word_key_) { draw_word(s, st, shine); word_key_ = key; }
       }
 
-      // 4. the four systems' colors, 30ms apart from 800ms, each over 100ms
+      // 4. the systems' colors, 30ms apart from 800ms, each over 100ms
       if (t >= 800) {
-        int x0 = (SCREEN_W - (4 * kBarW + 3 * kBarGap)) / 2;
-        for (int i = 0; i < 4; i++) {
+        int x0 = (SCREEN_W - (ui::kSysCount * kBarW + (ui::kSysCount - 1) * kBarGap)) / 2;
+        for (int i = 0; i < ui::kSysCount; i++) {
           int lt = (int)t - 800 - i * 30;
           int w = lt <= 0 ? 0 : lt >= 100 ? kBarW : kBarW * lt / 100;
           w = w / 8 * 8;
