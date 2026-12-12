@@ -93,7 +93,7 @@ class SelectScene : public Scene {
     int selected_{0};
     // The system last opened: a new SelectScene (made on the way back from
     // a system's ROM list) starts on it.
-    static inline int last_selected_ = 0;
+    static inline int last_selected_ = (int)ui::Sys::Tetris;
     bool dirty_{true};
     int anim_key_{-1};
 

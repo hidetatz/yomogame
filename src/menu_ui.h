@@ -48,7 +48,9 @@ inline void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
     for (int xx = x + ((8 - x % 8) % 8); xx < x + w; xx += 8) g.drawPixel(xx, yy, kNavyDot);
 }
 
-enum class Sys : uint8_t { Tetris, SameGame, Nes, Gb, Snes };
+// The game-select carousel's order: the built-in games left of Tetris (where
+// it starts), the emulators right of it.
+enum class Sys : uint8_t { SameGame, Tetris, Nes, Gb, Snes };
 constexpr int kSysCount = 5;
 
 struct Theme {
@@ -62,14 +64,14 @@ struct Theme {
 
 inline const Theme& theme(Sys s) {
   static const Theme t[kSysCount] = {
-    {"TETRIS", rgb(0x2bd9c5), rgb(0x0f2a2c), rgb(0xd9fffa),
-     rgb(0x0c1b1d), rgb(0x123336), rgb(0xd9fffa), rgb(0x2bd9c5), rgb(0x0c1b1d),
-     rgb(0x9ad9d1), rgb(0x6fb8b0), rgb(0x2bd9c5), rgb(0x2bd9c5),
-     {rgb(0x2bd9c5)}, 1},
     {"SAMEGAME", rgb(0xb48cf0), rgb(0x221a33), rgb(0xf0e6ff),
      rgb(0x14101d), rgb(0x2a2040), rgb(0xf0e6ff), rgb(0xb48cf0), rgb(0x14101d),
      rgb(0xd0c4e6), rgb(0x9a8cb8), rgb(0xb48cf0), rgb(0xb48cf0),
      {rgb(0xf0502a), rgb(0xf2b20a), rgb(0x18c48a), rgb(0x2a9ef0)}, 4},   // samegame.h's blocks
+    {"TETRIS", rgb(0x2bd9c5), rgb(0x0f2a2c), rgb(0xd9fffa),
+     rgb(0x0c1b1d), rgb(0x123336), rgb(0xd9fffa), rgb(0x2bd9c5), rgb(0x0c1b1d),
+     rgb(0x9ad9d1), rgb(0x6fb8b0), rgb(0x2bd9c5), rgb(0x2bd9c5),
+     {rgb(0x2bd9c5)}, 1},
     {"NES", rgb(0xe5484d), rgb(0x2b1416), rgb(0xffe1e2),
      rgb(0x161012), rgb(0x3a1c1f), rgb(0xffe1e2), rgb(0xe5484d), rgb(0xffffff),
      rgb(0xd8c4c6), rgb(0x9a8587), rgb(0xe5484d), rgb(0x8e8e93),
