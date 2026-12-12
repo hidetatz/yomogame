@@ -25,6 +25,7 @@
 #include "link/link.h"
 #include "merge/merge.h"
 #include "slide/slide.h"
+#include "gems/gems.h"
 #include "nes/nes_scene.h"
 #include "gb/gb_scene.h"
 #include "snes/snes_scene.h"
@@ -72,6 +73,7 @@ class SelectScene : public Scene {
         else if (sys == ui::Sys::Link)     next = new link::LinkScene();
         else if (sys == ui::Sys::Merge)    next = new merge::MergeScene();
         else if (sys == ui::Sys::Slide)    next = new slide::SlideScene();
+        else if (sys == ui::Sys::Gems)     next = new gems::GemsScene();
         else if (sys == ui::Sys::Nes)    next = new nes::NesScene();
         else if (sys == ui::Sys::Gb)     next = new gb::GbScene();
         else                             next = new snes::SnesScene();

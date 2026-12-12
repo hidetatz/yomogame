@@ -1,0 +1,157 @@
+// Makes GEMS' puzzles (src/gems/gems_puzzles.h): an n x n board split into n
+// regions, with one way to put n gems on it, one in each row, column and
+// region, no two touching (diagonals too).
+//
+// A puzzle: the gems placed at random (one a row and column, apart), each
+// the seed of its region; the regions grown at random over the rest; kept
+// if the solver finds that one way and no other. One that is another turned
+// or flipped is left out. Seeded, so it makes the same puzzles each time.
+//
+//   g++ -O2 -std=c++17 -o /tmp/gems_gen tools/gems_gen.cpp
+//   /tmp/gems_gen > src/gems/gems_puzzles.h
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+static std::mt19937 rng(20261212);
+static int rnd(int n) { return std::uniform_int_distribution<int>(0, n - 1)(rng); }
+
+struct Puzzle {
+  int n;
+  std::vector<int> region;   // by cell
+  std::vector<int> gem;      // the column, by row
+};
+
+// The ways to place the gems, counted up to 2.
+static int count_solutions(int n, const std::vector<int>& region, std::vector<int>* first = nullptr) {
+  std::vector<int> col(n, -1);
+  int found = 0;
+  std::vector<bool> used_col(n), used_reg(n);
+  auto go = [&](auto&& self, int r) -> void {
+    if (found >= 2) return;
+    if (r == n) {
+      if (!found && first) *first = col;
+      found++;
+      return;
+    }
+    for (int c = 0; c < n; c++) {
+      int g = region[r * n + c];
+      if (used_col[c] || used_reg[g]) continue;
+      if (r > 0 && std::abs(col[r - 1] - c) < 2) continue;
+      used_col[c] = used_reg[g] = true;
+      col[r] = c;
+      self(self, r + 1);
+      used_col[c] = used_reg[g] = false;
+      if (found >= 2) return;
+    }
+  };
+  go(go, 0);
+  return found;
+}
+
+static bool make(int n, Puzzle& out) {
+  // the gems: a column a row, each two rows' apart by 2 or more
+  std::vector<int> gem(n);
+  for (int tries = 0;; tries++) {
+    std::vector<int> p(n);
+    for (int i = 0; i < n; i++) p[i] = i;
+    std::shuffle(p.begin(), p.end(), rng);
+    bool ok = true;
+    for (int r = 1; r < n; r++) ok &= std::abs(p[r] - p[r - 1]) >= 2;
+    if (ok) { gem = p; break; }
+  }
+  std::vector<int> region(n * n, -1);
+  for (int r = 0; r < n; r++) region[r * n + gem[r]] = r;
+  // grow: a region at random takes an unclaimed cell next to it; each its
+  // own pace, so some stay small
+  std::vector<int> weight(n);
+  for (auto& w : weight) w = 1 + rnd(6);
+  int left = n * n - n;
+  const int dr[4] = {-1, 1, 0, 0}, dc[4] = {0, 0, -1, 1};
+  while (left) {
+    // a region by weight
+    int total = 0;
+    for (int w : weight) total += w;
+    int pick = rnd(total), g = 0;
+    while (pick >= weight[g]) pick -= weight[g++];
+    std::vector<int> frontier;
+    for (int i = 0; i < n * n; i++) {
+      if (region[i] != -1) continue;
+      int r = i / n, c = i % n;
+      for (int d = 0; d < 4; d++) {
+        int rr = r + dr[d], cc = c + dc[d];
+        if (rr >= 0 && rr < n && cc >= 0 && cc < n && region[rr * n + cc] == g) { frontier.push_back(i); break; }
+      }
+    }
+    if (frontier.empty()) { weight[g] = 0; continue; }   // walled in
+    region[frontier[rnd(frontier.size())]] = g;
+    left--;
+  }
+  if (count_solutions(n, region) != 1) return false;
+  out = {n, region, gem};
+  return true;
+}
+
+// The same for every turn and flip: the smallest of the 8, regions numbered
+// in the order met.
+static std::string canonical(const Puzzle& p) {
+  int n = p.n;
+  std::string best;
+  for (int t = 0; t < 8; t++) {
+    std::string s(n * n, 0);
+    int map[16];
+    std::fill(map, map + 16, -1);
+    int next = 0;
+    for (int r = 0; r < n; r++)
+      for (int c = 0; c < n; c++) {
+        int rr = r, cc = c;
+        if (t & 1) std::swap(rr, cc);
+        if (t & 2) rr = n - 1 - rr;
+        if (t & 4) cc = n - 1 - cc;
+        int g = p.region[rr * n + cc];
+        if (map[g] < 0) map[g] = next++;
+        s[r * n + c] = 'a' + map[g];
+      }
+    if (best.empty() || s < best) best = s;
+  }
+  return best;
+}
+
+static void emit(const char* name, const char* about, int n, int want) {
+  std::vector<Puzzle> got;
+  std::set<std::string> seen;
+  long tries = 0;
+  while ((int)got.size() < want) {
+    tries++;
+    Puzzle p;
+    if (!make(n, p)) continue;
+    if (!seen.insert(canonical(p)).second) continue;
+    got.push_back(p);
+  }
+  fprintf(stderr, "%dx%d: %d in %ld tries\n", n, n, want, tries);
+  int nibbles = n * n + n, bytes = (nibbles + 1) / 2;
+  printf("// %s\nstatic const uint8_t %s[][%d] = {\n", about, name, bytes);
+  for (auto& p : got) {
+    std::vector<int> v(p.region);
+    v.insert(v.end(), p.gem.begin(), p.gem.end());
+    v.resize(bytes * 2, 0);
+    printf("  {");
+    for (int i = 0; i < bytes; i++) printf("%s%d", i ? "," : "", v[2 * i] | v[2 * i + 1] << 4);
+    printf("},\n");
+  }
+  printf("};\n\n");
+}
+
+int main() {
+  printf("// Generated by tools/gems_gen.cpp: do not edit.\n#pragma once\n#include <stdint.h>\n\n");
+  printf("// A puzzle: each cell's region (row by row), then each row's gem column;\n");
+  printf("// a nibble each, the low one first.\n\n");
+  emit("kGemsEasy", "6x6", 6, 1000);
+  emit("kGemsNormal", "7x7", 7, 1000);
+  emit("kGemsHard", "8x8", 8, 1000);
+}

@@ -50,8 +50,8 @@ inline void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
 
 // The game-select carousel's order: the built-in games left of Tetris (where
 // it starts), the emulators right of it.
-enum class Sys : uint8_t { Slide, Merge, Link, SameGame, Tetris, Nes, Gb, Snes };
-constexpr int kSysCount = 8;
+enum class Sys : uint8_t { Gems, Slide, Merge, Link, SameGame, Tetris, Nes, Gb, Snes };
+constexpr int kSysCount = 9;
 
 struct Theme {
   const char* name;
@@ -64,6 +64,10 @@ struct Theme {
 
 inline const Theme& theme(Sys s) {
   static const Theme t[kSysCount] = {
+    {"GEMS", rgb(0x52d68a), rgb(0x12261a), rgb(0xe0ffe9),
+     rgb(0x0b140e), rgb(0x173322), rgb(0xe0ffe9), rgb(0x52d68a), rgb(0x0b140e),
+     rgb(0xc4e6cf), rgb(0x86ab92), rgb(0x52d68a), rgb(0x52d68a),
+     {rgb(0xc9574f), rgb(0xc9a53a), rgb(0x3f9fa8), rgb(0x8a5fc9)}, 4},   // gems.h's regions
     {"15 PUZZLE", rgb(0xf27a6b), rgb(0x2d1716), rgb(0xffe4e0),
      rgb(0x160d0c), rgb(0x341b19), rgb(0xffe4e0), rgb(0xf27a6b), rgb(0x160d0c),
      rgb(0xe6c9c4), rgb(0xb08a84), rgb(0xf27a6b), rgb(0xf27a6b),
@@ -159,6 +163,25 @@ inline void draw_icon(TFT_eSPI& g, Sys sys, int x, int y, int num, int den, cons
       cell(3, a.fall + 1, 0xb06cf0);
       cell(4, a.fall + 1, 0xb06cf0);
       cell(5, a.fall + 1, 0xb06cf0);
+      break;
+    }
+    case Sys::Gems: {
+      // A 4x4 board in four colored regions; its gems show one by one.
+      rect(1, 1, 46, 46, 0x060a07);
+      static const char kReg[4][5] = {"RRYY", "RTTY", "PTTY", "PPPT"};
+      static const int8_t kGem[4][2] = {{1, 0}, {3, 1}, {0, 2}, {2, 3}};   // (col, row)
+      auto hex_of = [](char k) -> uint32_t {
+        return k == 'R' ? 0xc9574f : k == 'Y' ? 0xc9a53a : k == 'T' ? 0x3f9fa8 : 0x8a5fc9;
+      };
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) rect(2 + c * 11, 2 + r * 11, 10, 10, hex_of(kReg[r][c]));   // 2..45 in 1..47
+      int shown = min(4, max(0, (a.fall + 1) * 4 / 6));   // 0 .. 4, then held
+      for (int i = 0; i < shown; i++) {
+        int cx = 2 + kGem[i][0] * 11, cy = 2 + kGem[i][1] * 11;
+        rect(cx + 4, cy + 2, 2, 6, 0xffffff);   // a small white diamond
+        rect(cx + 3, cy + 3, 4, 4, 0xffffff);
+        rect(cx + 2, cy + 4, 6, 2, 0xffffff);
+      }
       break;
     }
     case Sys::Slide: {
