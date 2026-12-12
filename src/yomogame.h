@@ -22,6 +22,7 @@
 #include "screen_area.h"
 #include "tetris/tetris.h"
 #include "samegame/samegame.h"
+#include "link/link.h"
 #include "nes/nes_scene.h"
 #include "gb/gb_scene.h"
 #include "snes/snes_scene.h"
@@ -66,6 +67,7 @@ class SelectScene : public Scene {
         ui::Sys sys = (ui::Sys)selected_;
         if      (sys == ui::Sys::Tetris) next = new tetris::TetrisScene();
         else if (sys == ui::Sys::SameGame) next = new samegame::SameGameScene();
+        else if (sys == ui::Sys::Link)     next = new link::LinkScene();
         else if (sys == ui::Sys::Nes)    next = new nes::NesScene();
         else if (sys == ui::Sys::Gb)     next = new gb::GbScene();
         else                             next = new snes::SnesScene();

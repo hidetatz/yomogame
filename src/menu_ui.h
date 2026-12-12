@@ -50,8 +50,8 @@ inline void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
 
 // The game-select carousel's order: the built-in games left of Tetris (where
 // it starts), the emulators right of it.
-enum class Sys : uint8_t { SameGame, Tetris, Nes, Gb, Snes };
-constexpr int kSysCount = 5;
+enum class Sys : uint8_t { Link, SameGame, Tetris, Nes, Gb, Snes };
+constexpr int kSysCount = 6;
 
 struct Theme {
   const char* name;
@@ -64,6 +64,10 @@ struct Theme {
 
 inline const Theme& theme(Sys s) {
   static const Theme t[kSysCount] = {
+    {"LINK", rgb(0xf5a524), rgb(0x2b2112), rgb(0xfff1d6),
+     rgb(0x141009), rgb(0x33281a), rgb(0xfff1d6), rgb(0xf5a524), rgb(0x141009),
+     rgb(0xe6d6b8), rgb(0xb09a74), rgb(0xf5a524), rgb(0xf5a524),
+     {rgb(0xe5484d), rgb(0x3a7bf0), rgb(0x3fbf6a), rgb(0xf2c21b)}, 4},   // link.h's first lines
     {"SAMEGAME", rgb(0xb48cf0), rgb(0x221a33), rgb(0xf0e6ff),
      rgb(0x14101d), rgb(0x2a2040), rgb(0xf0e6ff), rgb(0xb48cf0), rgb(0x14101d),
      rgb(0xd0c4e6), rgb(0x9a8cb8), rgb(0xb48cf0), rgb(0xb48cf0),
@@ -147,6 +151,30 @@ inline void draw_icon(TFT_eSPI& g, Sys sys, int x, int y, int num, int den, cons
       cell(3, a.fall + 1, 0xb06cf0);
       cell(4, a.fall + 1, 0xb06cf0);
       cell(5, a.fall + 1, 0xb06cf0);
+      break;
+    }
+    case Sys::Link: {
+      // A 4x4 board: two pairs' dots, their lines drawn out a cell at a
+      // time, then held.
+      rect(3, 3, 42, 42, 0x0c0a06);
+      static const int8_t red[5][2] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {3, 1}};
+      static const int8_t blue[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 3}, {2, 3}, {3, 3}};
+      int steps = a.fall + 2;   // 1 .. 8
+      auto line = [&](const int8_t (*p)[2], int n, uint32_t hex) {
+        for (int i = 0; i < n; i++) {
+          if (i > 0 && i < steps) {
+            int x0 = min(p[i - 1][0], p[i][0]), y0 = min(p[i - 1][1], p[i][1]);
+            int w = abs(p[i][0] - p[i - 1][0]), h = abs(p[i][1] - p[i - 1][1]);
+            rect(9 + x0 * 10, 9 + y0 * 10, w * 10 + 4, h * 10 + 4, hex);
+          }
+        }
+        for (int e : {0, n - 1}) {   // the dots
+          int cx = R(11 + p[e][0] * 10), cy = R(11 + p[e][1] * 10);
+          g.fillCircle(x + cx, y + cy, R(4), C(hex));
+        }
+      };
+      line(red, 5, 0xe5484d);
+      line(blue, 6, 0x3a7bf0);
       break;
     }
     case Sys::SameGame: {
