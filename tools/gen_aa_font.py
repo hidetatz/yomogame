@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Anti-aliased glyphs for the Tetris screen's stats values.
+"""Glyphs for the Tetris and SameGame screens' numbers (src/pixel_text.h).
 
 Renders the few characters those texts use from a TrueType font, 4 bits of
 coverage a pixel, into src/tetris/tetris_font.h. The renderer blends each pixel
-between the text and background colors (see AAFont in tetris_rendering.h).
+between the text and background colors (src/pixel_text.h).
 
     python3 tools/gen_aa_font.py [path/to/font.ttf]
 """

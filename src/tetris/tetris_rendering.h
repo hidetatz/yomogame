@@ -10,7 +10,7 @@
 
 #include <yomogi.h>
 
-#include "tetris_font.h"  // anti-aliased faces for the headings and stats
+#include "../pixel_text.h"  // the stats' digits
 
 #include "tetris_common.h"
 #include "tetris_buffer.h"
@@ -484,43 +484,6 @@ class GameRenderer {
       screen.drawString(string.c_str(), x, y, font);
     }
 
-    /* anti-aliased text (tetris_font.h): y is the top of the capitals */
-
-    static const AAGlyph* aa_glyph(const AAFontData& f, char c) {
-      for (int i = 0; i < f.count; i++) if (f.glyphs[i].ch == c) return &f.glyphs[i];
-      return nullptr;
-    }
-
-    static int aa_width(const AAFontData& f, const char* s) {
-      int w = 0;
-      for (; *s; s++) {
-        const AAGlyph* g = aa_glyph(f, *s);
-        w += g ? g->advance : f.cap / 2;  // a character the face lacks: a space
-      }
-      return w;
-    }
-
-    // Each pixel blends fg over bg by its coverage, so the ground under the
-    // text must be bg.
-    static void aa_draw(TFT_eSPI& g, const AAFontData& f, const char* s, int x, int y,
-                        uint16_t fg, uint16_t bg) {
-      uint16_t shade[16];
-      for (int a = 0; a < 16; a++) shade[a] = g.alphaBlend(a * 17, fg, bg);
-      int base = y + f.cap;
-      for (; *s; s++) {
-        const AAGlyph* gl = aa_glyph(f, *s);
-        if (!gl) { x += f.cap / 2; continue; }
-        for (int r = 0; r < gl->h; r++)
-          for (int c = 0; c < gl->w; c++) {
-            int n = r * gl->w + c;
-            uint8_t b = f.bits[gl->offset + n / 2];
-            uint8_t a = (n & 1) ? (b & 0x0f) : (b >> 4);
-            if (a) g.drawPixel(x + gl->x + c, base + gl->y + r, shade[a]);
-          }
-        x += gl->advance;
-      }
-    }
-
     // The labels (HOLD, NEXT, SCORE...): the built-in 6x8 face in the menu's
     // dim, as the Tetris menu writes its own (MODE, STARTING LEVEL)
     void render_header_label(const char* string, int x, int y) {
@@ -541,7 +504,7 @@ class GameRenderer {
       int w = dp.score_time_x_right - dp.stats_label_x;
       if (!stats_sprite.created()) stats_sprite.createSprite(w, kStatFont.cap + 1);
       stats_sprite.fillSprite(bgcolor);
-      aa_draw(stats_sprite, kStatFont, string, w - aa_width(kStatFont, string), 0, TFT_WHITE, bgcolor);
+      pixel_text::draw(stats_sprite, kStatFont, string, w - pixel_text::width(kStatFont, string), 0, TFT_WHITE, bgcolor);
       stats_sprite.pushSprite(dp.stats_label_x, y);
     }
 
