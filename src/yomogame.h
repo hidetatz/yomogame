@@ -33,7 +33,7 @@
 namespace yomogame {
 
 // The game-select screen: a carousel of the systems (LEFT/RIGHT, or
-// UP/DOWN), the selected one's icon animated, A to open it. The cards are
+// UP/DOWN; held, they go on), the selected one's icon animated, A to open it. The cards are
 // drawn into a sprite of the band they move in, so a slide repaints only
 // that band; idling repaints only the icon.
 class SelectScene : public Scene {
@@ -41,6 +41,9 @@ class SelectScene : public Scene {
     void enter(Context& ctx) override {
       dirty_ = true;
       prev_ = ctx.buttons.get();
+      // a direction held coming back (from a game's B) doesn't move at once
+      key_next_.step(prev_.RIGHT || prev_.DOWN, millis());
+      key_prev_.step(prev_.LEFT || prev_.UP, millis());
       selected_ = last_selected_;   // back from a system: on it again
       ui::MenuSound::get().attach(ctx.audio);
       ::Sound::preload();            // Tetris's sound effects, in the background
@@ -79,8 +82,9 @@ class SelectScene : public Scene {
         else                             next = new snes::SnesScene();
       }
       int to = selected_;
-      if (((b.RIGHT && !prev_.RIGHT) || (b.DOWN && !prev_.DOWN)) && selected_ < ui::kSysCount - 1) to++;
-      if (((b.LEFT && !prev_.LEFT) || (b.UP && !prev_.UP)) && selected_ > 0) to--;
+      uint32_t now = millis();
+      if (key_next_.step(b.RIGHT || b.DOWN, now) != ui::KeyRepeat::None && selected_ < ui::kSysCount - 1) to++;
+      if (key_prev_.step(b.LEFT || b.UP, now) != ui::KeyRepeat::None && selected_ > 0) to--;
       prev_ = b;
       if (to != selected_) { ui::MenuSound::get().cursor(); slide(s, to); }
       else animate(s);
@@ -98,6 +102,7 @@ class SelectScene : public Scene {
     TFT_eSprite* band_{nullptr};
     TFT_eSprite* icon_{nullptr};
     input::ButtonState prev_{};
+    ui::KeyRepeat key_next_, key_prev_;   // RIGHT or DOWN, LEFT or UP
     int selected_{0};
     // The system last opened: a new SelectScene (made on the way back from
     // a system's ROM list) starts on it.
