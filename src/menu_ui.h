@@ -50,8 +50,8 @@ inline void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
 
 // The game-select carousel's order: the built-in games left of Tetris (where
 // it starts), the emulators right of it.
-enum class Sys : uint8_t { Link, SameGame, Tetris, Nes, Gb, Snes };
-constexpr int kSysCount = 6;
+enum class Sys : uint8_t { Merge, Link, SameGame, Tetris, Nes, Gb, Snes };
+constexpr int kSysCount = 7;
 
 struct Theme {
   const char* name;
@@ -64,6 +64,10 @@ struct Theme {
 
 inline const Theme& theme(Sys s) {
   static const Theme t[kSysCount] = {
+    {"MERGE", rgb(0x5b8cff), rgb(0x141c33), rgb(0xe2eaff),
+     rgb(0x0d1220), rgb(0x1a2440), rgb(0xe2eaff), rgb(0x5b8cff), rgb(0x0d1220),
+     rgb(0xc4d0ee), rgb(0x8494bd), rgb(0x5b8cff), rgb(0x5b8cff),
+     {rgb(0x3f73c9), rgb(0x1f9a8f), rgb(0x9a7a10), rgb(0xc6302e)}, 4},   // merge.h's tiles
     {"LINK", rgb(0xf5a524), rgb(0x2b2112), rgb(0xfff1d6),
      rgb(0x141009), rgb(0x33281a), rgb(0xfff1d6), rgb(0xf5a524), rgb(0x141009),
      rgb(0xe6d6b8), rgb(0xb09a74), rgb(0xf5a524), rgb(0xf5a524),
@@ -151,6 +155,22 @@ inline void draw_icon(TFT_eSPI& g, Sys sys, int x, int y, int num, int den, cons
       cell(3, a.fall + 1, 0xb06cf0);
       cell(4, a.fall + 1, 0xb06cf0);
       cell(5, a.fall + 1, 0xb06cf0);
+      break;
+    }
+    case Sys::Merge: {
+      // A 4x4 board of tiles; one slides along the top row into its
+      // match at the end.
+      rect(1, 1, 46, 46, 0x0a0e18);
+      static const uint32_t kTile[4][4] = {
+        {0, 0, 0, 0x3f73c9},
+        {0, 0x4f6a9e, 0, 0x2f86c4},
+        {0x1f9a8f, 0x2f86c4, 0x3f73c9, 0x9a7a10},
+        {0xc6302e, 0xb8620c, 0x1f9a8f, 0x2f9a4c},
+      };
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) rect(3 + c * 11, 3 + r * 11, 9, 9, kTile[r][c] ? kTile[r][c] : 0x161d30);
+      int col = min(3, max(0, (a.fall + 1) / 2));   // 0..3, then held at the match
+      rect(3 + col * 11, 3, 9, 9, 0x3f73c9);
       break;
     }
     case Sys::Link: {
