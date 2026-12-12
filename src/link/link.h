@@ -75,7 +75,7 @@ constexpr int kMaxN = 10, kMaxCells = kMaxN * kMaxN;
 // Which puzzles of each size are cleared (a bit each), kept in NVS ("link").
 class Records {
   public:
-    static constexpr int kMaxPuzzles = 512;
+    static constexpr int kMaxPuzzles = 1024;   // (a save from fewer reads back as is)
 
     static Records& get() { static Records r; return r; }
 
@@ -228,7 +228,6 @@ class LinkScene : public Scene {
       screen_area::use(s);
       s.fillScreen(t.screen);
       header_.draw(s, ui::Sys::Link, nullptr);
-      ui::key_hints(s, 231, t.dim, t.screen, t.key_a, "PLAY", t.key_b, "BACK");
       if (!row_) row_ = make_sprite(s, kRowW, kRowH);
       if (!list_spr_) list_spr_ = make_sprite(s, kListW, kListH);
       list_top_ = max(0, sel() / kListCols - kListRows / 2);
@@ -311,12 +310,25 @@ class LinkScene : public Scene {
     // Non-null to leave (to the game-select screen).
     Scene* tick_menu(Context& ctx) {
       TFT_eSPI& s = ctx.screen;
-      if (menu_dirty_) { draw_row(s); draw_list(s); menu_dirty_ = false; }
+      if (menu_dirty_) {
+        const ui::Theme& t = ui::theme(ui::Sys::Link);
+        draw_row(s);
+        draw_list(s);
+        ui::key_hints(s, 231, t.dim, t.screen, t.key_a, on_grid_ ? "PLAY" : "SELECT", t.key_b, "BACK");
+        menu_dirty_ = false;
+      }
       header_.tick(millis(), ctx.power.status());
       input::ButtonState b = ctx.buttons.get();
       input::ButtonState p = prev_;
       prev_ = b;
-      if (pressed(b.B, p.B)) return make_select_scene();
+      // B: from the grid back to the size's row, from there out
+      if (pressed(b.B, p.B)) {
+        if (!on_grid_) return make_select_scene();
+        sound_->sound_cancel();
+        on_grid_ = false;
+        menu_dirty_ = true;
+        return nullptr;
+      }
       if (pressed(b.A, p.A)) {
         sound_->sound_cursor();
         if (on_grid_) { start_game(ctx, sel()); return nullptr; }
@@ -332,13 +344,9 @@ class LinkScene : public Scene {
       if (!on_grid_) {
         int d = right - left, to = (int)difficulty_ + d;
         if (d && to >= 0 && to < 3) { difficulty_ = (Difficulty)to; moved = true; }
-        if (down) { on_grid_ = true; moved = true; }
       } else {
         int cur = sel(), to = cur;
-        if (up) {
-          if (cur < kListCols) { on_grid_ = false; moved = true; }   // past the top: the size's row
-          else to = cur - kListCols;
-        }
+        if (up && cur >= kListCols) to = cur - kListCols;
         if (down && cur + kListCols < sp.count) to = cur + kListCols;
         if (left && cur > 0) to = cur - 1;
         if (right && cur + 1 < sp.count) to = cur + 1;

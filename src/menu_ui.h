@@ -165,11 +165,11 @@ inline void draw_icon(TFT_eSPI& g, Sys sys, int x, int y, int num, int den, cons
           if (i > 0 && i < steps) {
             int x0 = min(p[i - 1][0], p[i][0]), y0 = min(p[i - 1][1], p[i][1]);
             int w = abs(p[i][0] - p[i - 1][0]), h = abs(p[i][1] - p[i - 1][1]);
-            rect(9 + x0 * 10, 9 + y0 * 10, w * 10 + 4, h * 10 + 4, hex);
+            rect(7 + x0 * 10, 7 + y0 * 10, w * 10 + 4, h * 10 + 4, hex);
           }
         }
         for (int e : {0, n - 1}) {   // the dots
-          int cx = R(11 + p[e][0] * 10), cy = R(11 + p[e][1] * 10);
+          int cx = R(9 + p[e][0] * 10), cy = R(9 + p[e][1] * 10);   // dots 5..43: centered
           g.fillCircle(x + cx, y + cy, R(4), C(hex));
         }
       };
