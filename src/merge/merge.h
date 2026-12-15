@@ -3,7 +3,7 @@
 // MERGE: a 4x4 board of numbered tiles. The D-pad slides them all one way;
 // two of a number that meet become one of twice it, scoring its value. A
 // 2 (sometimes a 4) comes in after each move; the game ends when no move is
-// left. B takes back moves (as many as were made), START pauses.
+// left; no move is taken back. START pauses.
 //
 // The setup screen is the best score and START. Drawn from the shell's task,
 // in the look of the other built-in games.
@@ -11,7 +11,6 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <TFT_eSPI.h>
-#include <vector>
 
 #include <audio.h>
 #include <input.h>
@@ -278,8 +277,6 @@ class MergeScene : public Scene {
 
     Board board_;
     uint32_t score_{0};
-    struct Snapshot { Board board; uint32_t score; };
-    std::vector<Snapshot> history_;
     TFT_eSprite* board_spr_{nullptr};
     TFT_eSprite* num_spr_{nullptr};
     TFT_eSprite* modal_{nullptr};
@@ -294,7 +291,6 @@ class MergeScene : public Scene {
       board_.spawn();
       board_.spawn();
       score_ = 0;
-      history_.clear();
       if (!board_spr_) board_spr_ = make_sprite(s, kBoardW, kBoardW);
       if (!num_spr_) num_spr_ = make_sprite(s, kSideW, kNumH);
       screen_area::use(s);
@@ -302,8 +298,6 @@ class MergeScene : public Scene {
       ui::text(s, "SCORE", kSideX, kBoardY + 4, colors::kLabel, colors::kBg, 1, TL_DATUM);
       ui::text(s, "BEST", kSideX, kBoardY + 40, colors::kLabel, colors::kBg, 1, TL_DATUM);
       // the keys, at the column's foot
-      ui::text(s, "B", kSideX, kBoardY + kBoardW - 30, colors::kAccent, colors::kBg, 1, TL_DATUM);
-      ui::text(s, "UNDO", kSideX + 9, kBoardY + kBoardW - 30, colors::kLabel, colors::kBg, 1, TL_DATUM);
       ui::text(s, "START", kSideX, kBoardY + kBoardW - 18, colors::kAccent, colors::kBg, 1, TL_DATUM);
       ui::text(s, "PAUSE", kSideX, kBoardY + kBoardW - 8, colors::kLabel, colors::kBg, 1, TL_DATUM);
       draw_board(s);
@@ -408,7 +402,6 @@ class MergeScene : public Scene {
       Board::Move moves[kN * kN];
       int n = 0;
       if (!board_.slide(dir, score_, moves, &n)) return;   // nothing moves that way
-      history_.push_back({before, score_before});
       // merged: a cell two tiles went to
       bool pop[kN * kN] = {};
       int count[kN * kN] = {};
@@ -439,23 +432,12 @@ class MergeScene : public Scene {
       }
     }
 
-    void undo(TFT_eSPI& s) {
-      if (history_.empty()) return;
-      board_ = history_.back().board;
-      score_ = history_.back().score;
-      history_.pop_back();
-      sound_->sound_hold();
-      draw_board(s);
-      draw_scores(s);
-    }
-
     void tick_playing(Context& ctx) {
       TFT_eSPI& s = ctx.screen;
       input::ButtonState b = ctx.buttons.get();
       input::ButtonState p = prev_;
       prev_ = b;
       if (pressed(b.START, p.START)) { open_pause(s); return; }
-      if (pressed(b.B, p.B)) { undo(s); return; }
       if (pressed(b.UP, p.UP)) do_move(s, 0);
       else if (pressed(b.DOWN, p.DOWN)) do_move(s, 1);
       else if (pressed(b.LEFT, p.LEFT)) do_move(s, 2);
