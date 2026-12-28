@@ -1,6 +1,7 @@
 #pragma once
 
-// SNES two-player over ESP-NOW, between two yomogames running the same game.
+// SNES two-player over ESP-NOW, between two yomogames running the same game
+// (NES two-player too, nes/nes_scene.h: the same protocol, its pads 8 bits).
 // Turned on from the in-game menu (both volume buttons, SnesScene::run_menu).
 //
 // Lockstep: both devices run the same game from the same state, and every
@@ -327,6 +328,7 @@ inline void end() {
 inline Phase phase() { return st.phase; }
 inline bool paired() { return st.has_peer && st.role_known; }
 inline bool host() { return st.host; }
+inline uint32_t session_id() { return st.sid; }   // the same on both sides, once synced
 inline const char* peer_name() { return st.peer_name; }
 inline bool peer_gone() { return !peer_alive() || st.bye; }
 // a yomogame nearby running another game (its file name), or nullptr

@@ -70,7 +70,9 @@ unsigned long last_fps_update = 0;
 int current_fps = 0;
  
 #define INP_JOYPAD0 0x0001
+#define INP_JOYPAD1 0x0002
 static nesinput_t joypad_p1;
+static nesinput_t joypad_p2;   // two-player (nes_scene.h): the other device's
 
 #define HW_MASK_A 0x01
 #define HW_MASK_B 0x02
@@ -485,7 +487,33 @@ extern "C" void osd_setpalette(rgb_t *pal) {
 
 extern "C" int nes_get_gamepad_state();
 
+extern "C" void osd_set_pads(int p1, int p2) {
+  joypad_p1.data = p1;
+  joypad_p2.data = p2;
+}
+
+// A frame's sound, a set number of samples (two-player: the APU's state
+// moves on as it makes them, and the CPU reads some of it, so both devices
+// must make the same).
+extern "C" void osd_mix_frame(int samples) {
+  if (!runtime_sound_enabled || !emulator_audio_callback || !mono_buffer) return;
+  if (samples > 2048) samples = 2048;
+  emulator_audio_callback(mono_buffer, samples);
+  nes_audio_push(mono_buffer, samples);
+}
+
+// The current picture (the emulator's last frame) into fb: the in-game menu
+// draws over it.
+extern "C" void osd_blit(bitmap_t* bmp);
+extern "C" void osd_draw_picture(uint16_t* fb) {
+  uint16_t* keep = frame_buffer;
+  frame_buffer = fb;
+  osd_blit(game_bitmap);
+  frame_buffer = keep;
+}
+
 extern "C" void osd_getinput(void) {
+  if (nes_link_in_session()) return;   // the session sets both controllers
   int hw = nes_get_gamepad_state();
   int nes_data = 0;
 
@@ -510,6 +538,9 @@ extern "C" int osd_init() {
   joypad_p1.data = 0;
   
   input_register(&joypad_p1);
+  joypad_p2.type = INP_JOYPAD1;
+  joypad_p2.data = 0;
+  input_register(&joypad_p2);
   Serial.println("[OSD] Input registered successfully");
   
   if (osd_init_sound() != 0) { 
@@ -655,7 +686,9 @@ extern "C" void vid_flush() {
     }
   }
 
-  if (runtime_sound_enabled && emulator_audio_callback) {
+  if (runtime_sound_enabled && emulator_audio_callback && !nes_link_in_session()) {
+    // (in a two-player session each frame's sound is made at its end, a set
+    // amount: osd_mix_frame)
     // Ask the APU for as many samples as real time has elapsed since the last
     // call, not a fixed 60fps quota. When the emulator runs below 60fps this
     // keeps average production at AUDIO_SAMPLE_RATE and stops the ring

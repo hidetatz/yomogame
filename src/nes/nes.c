@@ -13,6 +13,7 @@
 #include <nes_mmc.h>
 #include <vid_drv.h>
 #include <nofrendo.h>
+#include "nes_bridge.h"
 
 #pragma GCC optimize("O3")
 #pragma GCC optimize("unroll-loops")
@@ -315,6 +316,47 @@ static void system_video(bool draw)
    osd_getinput();
 }
  
+/* yomogame two-player (nes_scene.h): a power-on both devices make the same
+ * way, so that from here the game's state follows from the two controllers
+ * alone. The few things reset leaves or fills at random are made the same:
+ * rand() seeded alike (OAM and CHR RAM are filled from it), the picture
+ * memory cleared, the frame counter and the CPU's cycle count started over. */
+void nes_link_power_on(unsigned seed)
+{
+   void ppu_clear_memory(void);
+
+   srand(seed);
+   ppu_clear_memory();
+   nes_reset(HARD_RESET);
+   nes6502_getcycles(true);
+   nes.scanline_cycles = 0;
+   nes.fiq_occurred = false;
+   nes.fiq_state = 0;
+   nes.fiq_cycles = (int) NES_FIQ_PERIOD;
+}
+
+/* The cartridge RAM ($6000-$7FFF; NULL if none) and its size. */
+uint8_t *nes_link_sram(int *size)
+{
+   *size = nes.rominfo && nes.rominfo->sram ? 0x2000 : 0;
+   return *size ? nes.rominfo->sram : NULL;
+}
+
+/* A hash of the game's state, to tell two devices apart that have drifted:
+ * the CPU's RAM and the cartridge RAM. */
+uint32_t nes_link_state_hash(void)
+{
+   uint32_t h = 2166136261u;
+   int i, size;
+   const uint8 *ram = nes.cpu->mem_page[0];
+   const uint8_t *sram = nes_link_sram(&size);
+   for (i = 0; i < NES_RAMSIZE; i++)
+      h = (h ^ ram[i]) * 16777619u;
+   for (i = 0; i < size; i++)
+      h = (h ^ sram[i]) * 16777619u;
+   return h;
+}
+
 void nes_emulate(void)
 {
    int last_ticks, frames_to_render;
@@ -328,6 +370,27 @@ void nes_emulate(void)
 
    while (false == nes.poweroff)
    {
+      /* yomogame: the in-game menu, and two-player (nes_scene.h). In a
+       * session the frames go in lockstep with the other device, each as
+       * it says (drawn or not), not by the timer's ticks. */
+      int link = nes_link_poll();
+      if (link != NES_LINK_NORMAL)
+      {
+         if (link == NES_LINK_SESSION)
+         {
+            int draw = nes_link_frame_begin();
+            if (draw >= 0)
+            {
+               nes_renderframe(draw != 0);
+               system_video(draw != 0);
+               nes_link_frame_end();
+            }
+         }
+         last_ticks = nofrendo_ticks;   /* no catching up on the time that took */
+         frames_to_render = 0;
+         continue;
+      }
+
       if (nofrendo_ticks != last_ticks)
       {
          int tick_diff = nofrendo_ticks - last_ticks;

@@ -83,6 +83,16 @@ void ppu_getcontext(ppu_t *dest_ppu)
    dest_ppu->page[15] = dest_ppu->page[11] - 0x1000;
 }
 
+/* yomogame two-player: the nametables and palette cleared, so a power-on
+ * starts both devices from the same picture memory (reset leaves them). */
+void ppu_clear_memory(void)
+{
+   if (!ppu_cur)
+      return;
+   memset(ppu.nametab, 0, sizeof(ppu.nametab));
+   memset(ppu.palette, 0, sizeof(ppu.palette));
+}
+
 ppu_t *ppu_create(void)
 {
    static bool pal_generated = false;
