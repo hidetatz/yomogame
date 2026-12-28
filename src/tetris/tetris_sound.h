@@ -4,6 +4,7 @@
 
 #include <Arduino.h>
 #include <string.h>
+#include <math.h>
 
 #include <LittleFS.h>
 #include <freertos/FreeRTOS.h>
@@ -13,7 +14,7 @@ struct Command {
   enum Type : uint8_t {
     PlayCursorSFX, PlayCountdownSFX, PlayHardDropSFX, PlayHoldSFX,
     PlayClearLines123SFX, PlayTetrisSFX, PlayPauseSFX, PlayResumeSFX,
-    PlayCancelSFX, PlaySuccessSFX, PlayFailSFX, StartBGM, StopBGM
+    PlayCancelSFX, PlaySuccessSFX, PlayFailSFX, PlayYakuSFX, PlayKoikoiSFX, StartBGM, StopBGM
   } type;
 };
 
@@ -46,6 +47,55 @@ class SFX {
       f.read((uint8_t*)pcm, bytes);
       length = bytes / 2;
       f.close();
+    }
+
+    // n samples of room (PSRAM), zeroed, to synthesize into.
+    bool alloc(uint32_t n) {
+      free(pcm);
+      pcm = (int16_t*)heap_caps_calloc(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      length = pcm ? n : 0;
+      return pcm != nullptr;
+    }
+
+    // Scales it so its loudest sample is peak (the files' sounds peak
+    // about 22000: the synthesized ones as loud as they).
+    void normalize(int peak) {
+      if (!pcm) return;
+      int m = 1;
+      for (uint32_t i = 0; i < length; i++) m = max(m, abs((int)pcm[i]));
+      for (uint32_t i = 0; i < length; i++) pcm[i] = (int16_t)((int32_t)pcm[i] * peak / m);
+    }
+
+    // Adds a bell's note at t seconds: f Hz with two overtones, dying away
+    // over tau seconds (rate: samples a second). Cheap per sample (each
+    // partial a two-term recurrence, the decay a multiply) and yielding now
+    // and then: it runs on the loading task, which must not hold its core.
+    void bell(float t, float f, float amp, float tau, int rate) {
+      if (!pcm) return;
+      uint32_t i0 = (uint32_t)(t * rate), n = (uint32_t)(tau * 5 * rate);
+      float k[3], y1[3], y2[3];
+      for (int p = 0; p < 3; p++) {
+        float w = 6.2831853f * f * (p + 1) / rate;
+        k[p] = 2.0f * cosf(w);
+        y1[p] = 0.0f;           // sin(0)
+        y2[p] = -sinf(w);       // sin(-w)
+      }
+      const float gain[3] = {1.0f, 0.45f, 0.2f};
+      float e = amp, decay = expf(-1.0f / (tau * rate));
+      for (uint32_t i = 0; i < n && i0 + i < length; i++) {
+        float v = 0.0f;
+        for (int p = 0; p < 3; p++) {
+          float y = k[p] * y1[p] - y2[p];
+          y2[p] = y1[p];
+          y1[p] = y;
+          v += gain[p] * y;
+        }
+        float att = i < 40 ? i / 40.0f : 1.0f;
+        int32_t a = pcm[i0 + i] + (int32_t)(v * e * att);
+        pcm[i0 + i] = (int16_t)(a > 32767 ? 32767 : a < -32768 ? -32768 : a);
+        e *= decay;
+        if ((i & 4095) == 4095) vTaskDelay(1);
+      }
     }
 };
 
@@ -104,6 +154,7 @@ class Sound {
         cancel.load("/tetris/sfx_cancel.raw");
         success.load("/tetris/sfx_success.raw");
         fail.load("/tetris/sfx_fail.raw");
+        synth_koikoi(22050);
         loaded = true;
       }
       xSemaphoreGive(load_lock());
@@ -122,6 +173,8 @@ class Sound {
     void sound_cancel()          { send(Command::PlayCancelSFX); }
     void sound_success()         { send(Command::PlaySuccessSFX); }
     void sound_fail()            { send(Command::PlayFailSFX); }
+    void sound_yaku()            { send(Command::PlayYakuSFX); }     // KOIKOI: a yaku made
+    void sound_koikoi()          { send(Command::PlayKoikoiSFX); }   // ... koikoi called
     void start_bgm()             { send(Command::StartBGM); }
     void stop_bgm()              { send(Command::StopBGM); }
 
@@ -139,6 +192,26 @@ class Sound {
 
     static inline SFX cursor, countdown, hard_drop, hold, clear_lines_123, tetris;
     static inline SFX pause, resume, cancel, success, fail;
+    static inline SFX yaku, koikoi;   // synthesized, not from files
+
+    // KOIKOI's two: a yaku, a run of bell notes up the yo scale (D E G A D)
+    // ringing into a chord; koikoi, two wooden clacks.
+    static void synth_koikoi(int rate) {
+      if (yaku.alloc(rate * 3 / 2)) {
+        static const float kNotes[5] = {587.3f, 659.3f, 784.0f, 880.0f, 1174.7f};
+        for (int i = 0; i < 5; i++) yaku.bell(i * 0.085f, kNotes[i], 3200, i == 4 ? 0.32f : 0.16f, rate);
+        yaku.bell(0.425f, 880.0f, 1800, 0.3f, rate);
+        yaku.bell(0.425f, 587.3f, 1800, 0.3f, rate);
+      }
+      yaku.normalize(22000);
+      if (koikoi.alloc(rate * 8 / 10)) {
+        for (int k = 0; k < 2; k++) {
+          koikoi.bell(k * 0.17f, 1046.5f, 7000, 0.07f, rate);
+          koikoi.bell(k * 0.17f, 1568.0f, 3500, 0.05f, rate);
+        }
+      }
+      koikoi.normalize(22000);
+    }
 
     static void fill_trampoline(void* ctx, int16_t* buf, int frames) {
       static_cast<Sound*>(ctx)->fill(buf, frames);
@@ -159,6 +232,8 @@ class Sound {
           case Command::PlayCancelSFX:        enqueue_voice(cancel); break;
           case Command::PlaySuccessSFX:       enqueue_voice(success); break;
           case Command::PlayFailSFX:          enqueue_voice(fail); break;
+          case Command::PlayYakuSFX:          enqueue_voice(yaku); break;
+          case Command::PlayKoikoiSFX:        enqueue_voice(koikoi); break;
           case Command::StartBGM: {
             if (bgm) bgm.close();
             bgm = LittleFS.open("/tetris/iwashiro_dokudoku_dog.raw", "r");

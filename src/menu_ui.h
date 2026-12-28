@@ -19,6 +19,7 @@
 #include "power.h"
 #include "battery_badge.h"
 #include "jp_text.h"
+#include "koikoi/koikoi_art.h"
 
 namespace yomogame {
 namespace ui {
@@ -51,8 +52,8 @@ inline void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
 
 // The game-select carousel's order: the built-in games left of Tetris (where
 // it starts), the emulators right of it.
-enum class Sys : uint8_t { Lights, Gems, Slide, Merge, Link, SameGame, Tetris, Nes, Gb, Snes };
-constexpr int kSysCount = 10;
+enum class Sys : uint8_t { Koikoi, Bridges, Lights, Gems, Slide, Merge, Link, SameGame, Tetris, Nes, Gb, Snes };
+constexpr int kSysCount = 12;
 
 struct Theme {
   const char* name;
@@ -65,6 +66,14 @@ struct Theme {
 
 inline const Theme& theme(Sys s) {
   static const Theme t[kSysCount] = {
+    {"KOIKOI", rgb(0xd94f6b), rgb(0x2b141a), rgb(0xffe4ea),
+     rgb(0x14240f), rgb(0x22371a), rgb(0xffe4ea), rgb(0xd94f6b), rgb(0x14240f),
+     rgb(0xd5e3cc), rgb(0xa9bf9c), rgb(0xd94f6b), rgb(0xd94f6b),
+     {rgb(0xd2322d), rgb(0x2f7a3e), rgb(0xf2e6c9), rgb(0x2d5bd0)}, 4},   // koikoi_cards.h's red, pine, face, blue ribbon
+    {"BRIDGES", rgb(0x5ec8f0), rgb(0x10232f), rgb(0xe0f5ff),
+     rgb(0x0b1620), rgb(0x16303f), rgb(0xe0f5ff), rgb(0x5ec8f0), rgb(0x0b1620),
+     rgb(0xc4dce8), rgb(0x86a9bd), rgb(0x5ec8f0), rgb(0x5ec8f0),
+     {rgb(0x5ec8f0), rgb(0x6fbf8a), rgb(0xe6d3a8), rgb(0x6fbf8a)}, 4},   // bridges.h's sea, islands, planks
     {"LIGHTS", rgb(0xffc83d), rgb(0x2b230e), rgb(0xfff3d1),
      rgb(0x120f08), rgb(0x2e2612), rgb(0xfff3d1), rgb(0xffc83d), rgb(0x120f08),
      rgb(0xece0bd), rgb(0xa8996f), rgb(0xffc83d), rgb(0xffc83d),
@@ -168,6 +177,36 @@ inline void draw_icon(TFT_eSPI& g, Sys sys, int x, int y, int num, int den, cons
       cell(3, a.fall + 1, 0xb06cf0);
       cell(4, a.fall + 1, 0xb06cf0);
       cell(5, a.fall + 1, 0xb06cf0);
+      break;
+    }
+    case Sys::Koikoi: {
+      // The cherry's bright (the curtain), from KOIKOI's own card picture
+      // (54x80, sampled to the size drawn), lifting a little now and then.
+      int up = a.fall >= 2 && a.fall <= 4 ? 2 : 0;
+      int cx = 10, cy = 4 - up + 2;
+      rect(cx - 1, cy - 1, 29, 42, 0x111111);
+      int px = x + R(cx), py = y + R(cy), pw = R(cx + 27) - R(cx), ph = R(cy + 40) - R(cy);
+      for (int j = 0; j < ph; j++) {
+        const uint16_t* row = ::kCardIcon + (j * 80 / ph) * 54;
+        for (int i = 0; i < pw; i++) {
+          uint16_t c = row[i * 54 / pw];
+          g.drawPixel(px + i, py + j, fade >= 256 ? c : blend(c, bg, fade));
+        }
+      }
+      break;
+    }
+    case Sys::Bridges: {
+      // Four islands on the sea, bridges laid between them one by one.
+      rect(1, 1, 46, 46, 0x0a1e2e);
+      int laid = a.fall < 1 ? 0 : a.fall < 3 ? 1 : a.fall < 5 ? 2 : 3;
+      if (laid >= 1) rect(12, 10, 24, 3, 0xe6d3a8);                                   // top: one
+      if (laid >= 2) { rect(32, 12, 3, 24, 0xe6d3a8); rect(37, 12, 3, 24, 0xe6d3a8); } // right: two
+      if (laid >= 3) rect(12, 35, 24, 3, 0xe6d3a8);                                   // bottom: one
+      static const int8_t kAt[4][2] = {{12, 12}, {36, 12}, {12, 36}, {36, 36}};
+      for (auto& p : kAt) {
+        g.fillCircle(x + R(p[0]), y + R(p[1]), R(8), C(0x6fbf8a));
+        g.fillCircle(x + R(p[0]), y + R(p[1]), max(1, R(7)), C(0x2c4a3a));
+      }
       break;
     }
     case Sys::Lights: {

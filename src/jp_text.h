@@ -61,13 +61,14 @@ inline int width(const char* s) {
   return w;
 }
 
-// s with its top left at (x, y), in fg (the background left as it is).
-inline void draw(TFT_eSPI& g, const char* s, int x, int y, uint16_t fg) {
+// s with its top left at (x, y), in fg, each pixel scale x scale (the
+// background left as it is).
+inline void draw(TFT_eSPI& g, const char* s, int x, int y, uint16_t fg, int scale = 1) {
   while (*s) {
     int w;
     const uint8_t* gl = glyph(next(s), w);
     if (!gl) {
-      g.drawRect(x + 1, y + 1, w - 2, 10, fg);
+      g.drawRect(x + scale, y + scale, (w - 2) * scale, 10 * scale, fg);
     } else {
       for (int r = 0; r < kJpFontH; r++) {
         int run = -1;   // where the row's current run of set pixels began
@@ -75,11 +76,11 @@ inline void draw(TFT_eSPI& g, const char* s, int x, int y, uint16_t fg) {
           int bit = r * w + c;
           bool on = c < w && (gl[bit >> 3] & (0x80 >> (bit & 7)));
           if (on && run < 0) run = c;
-          if (!on && run >= 0) { g.drawFastHLine(x + run, y + r, c - run, fg); run = -1; }
+          if (!on && run >= 0) { g.fillRect(x + run * scale, y + r * scale, (c - run) * scale, scale, fg); run = -1; }
         }
       }
     }
-    x += w;
+    x += w * scale;
   }
 }
 
