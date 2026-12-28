@@ -51,8 +51,8 @@ inline void ground(TFT_eSPI& g, int x, int y, int w, int h, int oy) {
 
 // The game-select carousel's order: the built-in games left of Tetris (where
 // it starts), the emulators right of it.
-enum class Sys : uint8_t { Gems, Slide, Merge, Link, SameGame, Tetris, Nes, Gb, Snes };
-constexpr int kSysCount = 9;
+enum class Sys : uint8_t { Lights, Gems, Slide, Merge, Link, SameGame, Tetris, Nes, Gb, Snes };
+constexpr int kSysCount = 10;
 
 struct Theme {
   const char* name;
@@ -65,6 +65,10 @@ struct Theme {
 
 inline const Theme& theme(Sys s) {
   static const Theme t[kSysCount] = {
+    {"LIGHTS", rgb(0xffc83d), rgb(0x2b230e), rgb(0xfff3d1),
+     rgb(0x120f08), rgb(0x2e2612), rgb(0xfff3d1), rgb(0xffc83d), rgb(0x120f08),
+     rgb(0xece0bd), rgb(0xa8996f), rgb(0xffc83d), rgb(0xffc83d),
+     {rgb(0xffc83d), rgb(0xff9a3d), rgb(0xffc83d), rgb(0xff9a3d)}, 4},   // lights.h's lamps
     {"GEMS", rgb(0x52d68a), rgb(0x12261a), rgb(0xe0ffe9),
      rgb(0x0b140e), rgb(0x173322), rgb(0xe0ffe9), rgb(0x52d68a), rgb(0x0b140e),
      rgb(0xc4e6cf), rgb(0x86ab92), rgb(0x52d68a), rgb(0x52d68a),
@@ -164,6 +168,21 @@ inline void draw_icon(TFT_eSPI& g, Sys sys, int x, int y, int num, int den, cons
       cell(3, a.fall + 1, 0xb06cf0);
       cell(4, a.fall + 1, 0xb06cf0);
       cell(5, a.fall + 1, 0xb06cf0);
+      break;
+    }
+    case Sys::Lights: {
+      // A 3x3 board of lamps; the middle one pressed and the cross around
+      // it switching, again and again.
+      rect(1, 1, 46, 46, 0x0a0805);
+      bool on = (a.fall + 1) / 4 % 2 == 0;   // flips about every 0.6s
+      static const bool kBase[3][3] = {{true, false, false}, {false, false, true}, {false, true, false}};
+      for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) {
+          bool cross = (r == 1) != (c == 1) || (r == 1 && c == 1);
+          bool lit = kBase[r][c] != (cross && on);
+          rect(4 + c * 14, 4 + r * 14, 12, 12, lit ? 0xffc83d : 0x2a2314);
+          if (lit) rect(6 + c * 14, 6 + r * 14, 4, 3, 0xfff3d1);   // its shine
+        }
       break;
     }
     case Sys::Gems: {
