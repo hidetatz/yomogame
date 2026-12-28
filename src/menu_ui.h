@@ -18,6 +18,7 @@
 #include "board.h"
 #include "power.h"
 #include "battery_badge.h"
+#include "jp_text.h"
 
 namespace yomogame {
 namespace ui {
@@ -626,6 +627,12 @@ class RomList {
       return top < 0 ? 0 : top > last ? last : top;
     }
 
+    // A name with Japanese in it is drawn in PixelMplus (jp_text.h), one
+    // without in the menus' face.
+    int name_width(const char* shown) const {
+      return jp_text::needed(shown) ? jp_text::width(shown) : tft_->textWidth(shown, 1);
+    }
+
     int name_room(int i) const { return kRowW - 24 - (saves_ && saves_[i] ? 40 : 8); }
 
     // How far a long selected name has scrolled: still for 1s, then 30px/s
@@ -634,7 +641,7 @@ class RomList {
       if (sel_ >= count_) return 0;
       char shown[256];
       shown_name(sel_, shown, sizeof(shown));
-      int over = tft_->textWidth(shown, 1) - name_room(sel_);
+      int over = name_width(shown) - name_room(sel_);
       if (over <= 0) return 0;
       uint32_t run = (uint32_t)over * 1000 / 30;
       uint32_t cycle = 2 * (1000 + run);
@@ -662,7 +669,8 @@ class RomList {
         char shown[256];
         shown_name(i, shown, sizeof(shown));
         r.setViewport(24, 0, name_room(i), kRowH);
-        text(r, shown, -off, kRowH / 2, fg, bg, 1, ML_DATUM);
+        if (jp_text::needed(shown)) jp_text::draw(r, shown, -off, kRowH / 2 - 6, fg);   // kanji's 12 rows centered
+        else text(r, shown, -off, kRowH / 2, fg, bg, 1, ML_DATUM);
         r.resetViewport();
         if (sel) {   // a cartridge beside the selected one
           uint16_t body = blend(t.sel_fg, t.sel_bg, 180);
