@@ -109,9 +109,8 @@ static void IRAM_ATTR snes_lcd_pre_cb(spi_transaction_t* t) {
 // (snescore_mix_mono), from the DSP's state at that moment.
 //
 // Buttons: yomogame has A, B, START, SELECT and the d-pad. A/B are the
-// SNES's B/Y (the face buttons most games lean on: jump and run/attack).
-// With SELECT held: A = SNES A, B = SNES X, LEFT/RIGHT = L/R. SELECT pressed
-// and released on its own is the SNES's SELECT.
+// SNES's A/B. With SELECT held: A = SNES X, B = SNES Y, LEFT/RIGHT = L/R.
+// SELECT pressed and released on its own is the SNES's SELECT.
 class SnesScene : public Scene {
   public:
     void enter(Context& ctx) override {
@@ -705,16 +704,16 @@ class SnesScene : public Scene {
       input::ButtonState b = buttons_->get();
       uint16_t pad = 0;
       if (b.SELECT) {
-        if (b.A) pad |= PAD_A;
-        if (b.B) pad |= PAD_X;
+        if (b.A) pad |= PAD_X;
+        if (b.B) pad |= PAD_Y;
         if (b.LEFT) pad |= PAD_L;
         if (b.RIGHT) pad |= PAD_R;
         if (b.UP) pad |= PAD_UP;
         if (b.DOWN) pad |= PAD_DOWN;
         if (b.A || b.B || b.LEFT || b.RIGHT || b.UP || b.DOWN || b.START) select_alone_ = false;
       } else {
-        if (b.A) pad |= PAD_B;
-        if (b.B) pad |= PAD_Y;
+        if (b.A) pad |= PAD_A;
+        if (b.B) pad |= PAD_B;
         if (b.LEFT) pad |= PAD_LEFT;
         if (b.RIGHT) pad |= PAD_RIGHT;
         if (b.UP) pad |= PAD_UP;

@@ -323,10 +323,16 @@ static bool load(uint8_t* rom, int len) {
   Memory.ROM_Offset = 0;
   Memory.ROMReadOnly = false;
   if (!LoadROM(NULL)) return false;
-  if (Settings.SDD1 || Settings.SPC7110) return false;   // not built in
+  if (Settings.SDD1) return false;   // not built in
   if (!S9xInitDisplay() || !S9xInitGFX()) return false;
   S9xReset();
   if (Memory.SRAMSize) memset(Memory.SRAM, 0, (size_t)Memory.SRAMMask + 1);
+  // MOMOTETSU HAPPY (SPC7110) runs its factory check program, not the game,
+  // unless its cart RAM ends in this mark (written at the factory, kept by
+  // the battery). A save loaded after this brings its own.
+  if (Settings.SPC7110 && Memory.SRAMSize && Memory.SRAMMask + 1 >= 0x2000 &&
+      strncmp(Memory.ROMName, "MOMOTETSU HAPPY", 15) == 0)
+    memcpy(Memory.SRAM + 0x1ff0, "SPC7110 CHECK OK", 16);
   return true;
 }
 

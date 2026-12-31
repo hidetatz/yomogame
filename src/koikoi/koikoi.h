@@ -345,6 +345,10 @@ class KoikoiScene : public Scene {
     YakuList turn_yaku_{};          // the mover's yaku as its turn began
     uint32_t ann_until_{0};
     static constexpr uint32_t kAnnounceMs = 2300;
+    // a month's start: "N月目" shown big before anything happens (a dealt
+    // hand's end, or the first move)
+    uint32_t intro_until_{0};
+    static constexpr uint32_t kIntroMs = 1800;
 
     // Where each card is shown: w 0 not shown; back: face down.
     struct Spot { int16_t x, y, w, h; bool back; };
@@ -379,7 +383,8 @@ class KoikoiScene : public Scene {
       banner_until_ = 0;
       desync_ = false;
       counted_ = false;
-      act_at_ = millis() + kCpuMs;
+      intro_until_ = millis() + kIntroMs;
+      act_at_ = intro_until_ + kCpuMs;
       dirty_ = true;
       prev_ = ctx.buttons.get();
       state_ = State::PLAYING;
@@ -626,6 +631,17 @@ class KoikoiScene : public Scene {
         draw(s);
         return;
       }
+      if (intro_until_) {   // the month's title: A skips it
+        if ((int32_t)(now - intro_until_) < 0 && !pressed(b.A, p.A)) {
+          if (dirty_) draw(s);
+          return;
+        }
+        intro_until_ = 0;
+        act_at_ = now + kCpuMs;
+        dirty_ = true;
+        draw(s);
+        return;
+      }
       if (ann_until_) {
         if ((int32_t)(now - ann_until_) < 0) return;
         ann_until_ = 0;
@@ -649,7 +665,13 @@ class KoikoiScene : public Scene {
 
       switch (game_.phase) {
         case Phase::kMonthEnd:
-          if (pressed(b.A, p.A)) { game_.next_month(); hand_sel_ = 0; act_at_ = now + kCpuMs; dirty_ = true; }
+          if (pressed(b.A, p.A)) {
+            game_.next_month();
+            hand_sel_ = 0;
+            if (game_.phase != Phase::kGameEnd) intro_until_ = now + kIntroMs;
+            act_at_ = now + kCpuMs;
+            dirty_ = true;
+          }
           break;
         case Phase::kGameEnd:
           if (!counted_) {
@@ -973,14 +995,15 @@ class KoikoiScene : public Scene {
       const char* msg = nullptr;
       char mb[40];
       if (banner_until_) msg = banner_;
-      else if (moving || game_.phase == Phase::kMonthEnd || game_.phase == Phase::kGameEnd || game_.phase == Phase::kDraw) msg = nullptr;
+      else if (intro_until_ || moving || game_.phase == Phase::kMonthEnd || game_.phase == Phase::kGameEnd || game_.phase == Phase::kDraw) msg = nullptr;
       else if (my_choice()) msg = choosing ? "取る札を ←→ で選んで A" : game_.phase == Phase::kDecide ? "役ができました！" : "あなたの番です";
       else { snprintf(mb, sizeof(mb), "%sの番です", name_of(op)); msg = mb; }
       if (desync_) msg = "あいてと状態がずれました";
       if (msg) jt(g, msg, kW / 2, kMsgY, banner_until_ ? colors::kAccent : colors::kTitle, colors::kBg, MC_DATUM);
 
 
-      if (ann_until_) draw_announce(g);
+      if (intro_until_) draw_intro(g);
+      else if (ann_until_) draw_announce(g);
       else if (!moving) {
         if (game_.phase == Phase::kDecide) draw_decide(g);
         if (game_.phase == Phase::kMonthEnd) draw_month_end(g);
@@ -1027,6 +1050,32 @@ class KoikoiScene : public Scene {
         jt(g, row[i], kW / 2, cy + i * (12 * sc + 6), colors::kSelect, colors::kModal, TC_DATUM, sc);
       cy += names_h + 8;
       jt(g, pts, kW / 2, cy, TFT_WHITE, colors::kModal, TC_DATUM);
+    }
+
+    // The month starting, big across the middle: "N月目", of how many,
+    // and who plays first.
+    void draw_intro(TFT_eSprite& g) {
+      char t[24], sub[48];
+      bool last = game_.month + 1 >= game_.months;
+      snprintf(t, sizeof(t), "%d月目", game_.month + 1);
+      if (last && game_.months > 1) snprintf(sub, sizeof(sub), "最後の月です（全%d月）", game_.months);
+      else snprintf(sub, sizeof(sub), "全%d月", game_.months);
+      char first[40];
+      if (game_.dealer == me_) snprintf(first, sizeof(first), "あなたが先に打ちます");
+      else snprintf(first, sizeof(first), "%sが先に打ちます", name_of(game_.dealer));
+      int h = 10 + 48 + 8 + 12 + 6 + 12 + 10;
+      int y = (SCREEN_H - h) / 2 - 6;
+      g.fillRect(0, y, kW, h, colors::kModal);
+      for (int k = 0; k < 2; k++) {
+        g.drawFastHLine(0, y + k * 3, kW, colors::kSelect);
+        g.drawFastHLine(0, y + h - 1 - k * 3, kW, colors::kSelect);
+      }
+      int cy = y + 10;
+      jt(g, t, kW / 2, cy, colors::kSelect, colors::kModal, TC_DATUM, 4);
+      cy += 48 + 8;
+      jt(g, sub, kW / 2, cy, colors::kLabel, colors::kModal, TC_DATUM);
+      cy += 12 + 6;
+      jt(g, first, kW / 2, cy, TFT_WHITE, colors::kModal, TC_DATUM);
     }
 
     // A box in the middle: a title (doubled if it fits), lines (label,
@@ -1100,8 +1149,19 @@ class KoikoiScene : public Scene {
       int w = game_.end_winner;
       if (w < 0) snprintf(title, sizeof(title), "引き分け");
       else snprintf(title, sizeof(title), "%sの勝ち", name_of(w));
-      if (game_.end_how == EndHow::kDealtHand) {
-        lines[n][0] = "手役（手四・くっつき）"; lines[n][1] = "6点"; n++;
+      char kind[48];
+      if (game_.end_how == EndHow::kDealtHand && w >= 0) {
+        int per[12] = {}, four = -1;
+        for (int i = 0; i < game_.hand_n[w]; i++) if (++per[month_of(game_.hand[w][i])] == 4) four = month_of(game_.hand[w][i]);
+        if (four >= 0) {
+          snprintf(title, sizeof(title), "%sの手四", name_of(w));
+          snprintf(kind, sizeof(kind), "手札に%d月の札が4枚", four + 1);
+        } else {
+          snprintf(title, sizeof(title), "%sのくっつき", name_of(w));
+          snprintf(kind, sizeof(kind), "手札が同じ月2枚ずつ4組");
+        }
+        lines[n][0] = "配られた手札で勝ち"; lines[n][1] = ""; n++;
+        lines[n][0] = kind; lines[n][1] = "6点"; n++;
       } else if (game_.end_how == EndHow::kStop) {
         n = yaku_lines(game_.end_yaku, buf, lines, 6);
         if (game_.end_doubled7) { lines[n][0] = "7点以上"; lines[n][1] = "×2"; n++; }

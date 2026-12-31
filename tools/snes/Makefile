@@ -2,6 +2,8 @@
 # firmware's core (src/snes9x).
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall -Wno-unused-function -Wno-sign-compare
+# as the firmware is built (platformio.ini)
+CFLAGS += -DENABLE_SPC7110=1
 BUILD := build
 
 S9X_DIR := ../../src/snes9x
