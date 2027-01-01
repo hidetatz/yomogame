@@ -15,6 +15,10 @@
 //              time, in order. PING every kPingMs when there is nothing
 //              else to send; nothing heard for kTimeoutMs: the link is lost.
 //              BYE: the other player left.
+//              CURSOR: while choosing between two (the card to take, stop
+//              or koikoi), where this side's cursor is, with the game hash
+//              it belongs to: sent as it moves and again every kCursorMs,
+//              so the other side shows it live. Nothing waits for it.
 
 #include <Arduino.h>
 #include <esp_now.h>
@@ -25,9 +29,9 @@
 namespace yomogame {
 namespace koikoi_link {
 
-enum : uint8_t { kHello = 1, kStart = 2, kMove = 3, kAck = 4, kPing = 5, kBye = 6 };
-static constexpr uint8_t kVersion = 1;
-static constexpr uint32_t kHelloMs = 300, kStartResendMs = 200, kResendMs = 120, kPingMs = 500, kTimeoutMs = 5000;
+enum : uint8_t { kHello = 1, kStart = 2, kMove = 3, kAck = 4, kPing = 5, kBye = 6, kCursor = 7 };
+static constexpr uint8_t kVersion = 2;
+static constexpr uint32_t kHelloMs = 300, kStartResendMs = 200, kResendMs = 120, kPingMs = 500, kTimeoutMs = 5000, kCursorMs = 150;
 
 struct Packet {
   uint8_t magic[2];   // 'Y', 'K'
@@ -61,6 +65,10 @@ struct State {
   Move out[kQ]; int out_head = 0, out_tail = 0; uint8_t out_seq = 0;   // seq of out[out_head]
   uint32_t out_sent_ms = 0; bool out_sent = false;
   Move in[kQ]; int in_head = 0, in_tail = 0; uint8_t in_seq = 0;      // the next expected
+
+  // this side's cursor while choosing (sel -1: not choosing), and the other's
+  uint32_t cur_hash = 0; int8_t cur_sel = -1; bool cur_dirty = false; uint32_t cur_ms = 0;
+  uint32_t peer_cur_hash = 0; int8_t peer_cur_sel = -1;
 };
 
 inline State& st() { static State s; return s; }
@@ -101,6 +109,7 @@ inline bool begin(int months) {
   s.rx_head = s.rx_tail = 0;
   s.out_head = s.out_tail = 0; s.out_seq = 0; s.out_sent = false;
   s.in_head = s.in_tail = 0; s.in_seq = 0;
+  s.cur_sel = s.peer_cur_sel = -1; s.cur_dirty = false;
   s.hello_ms = 0;
   if (!radio::begin("koikoi", on_recv, on_sent)) { s.phase = Phase::kOff; return false; }
   radio::own_mac(s.me);
@@ -178,6 +187,11 @@ inline void poll() {
         }
         send(s.peer, kAck, p.seq);
         break;
+      case kCursor:
+        if (p.sid != s.sid || s.phase != Phase::kPlaying) break;
+        s.peer_cur_hash = p.hash;
+        s.peer_cur_sel = (int8_t)p.action;
+        break;
       case kBye:
         if (p.sid == s.sid && (s.phase == Phase::kPlaying || s.phase == Phase::kStarting)) s.phase = Phase::kLeft;
         break;
@@ -199,9 +213,13 @@ inline void poll() {
         send(s.peer, kMove, s.out_seq, m.action, m.hash);
         s.out_sent = true;
         s.out_sent_ms = now;
-      } else if (now - s.last_tx_ms >= kPingMs) {
-        send(s.peer, kPing);
       }
+      if (s.cur_sel >= 0 && (s.cur_dirty || now - s.cur_ms >= kCursorMs)) {
+        send(s.peer, kCursor, 0, (uint8_t)s.cur_sel, s.cur_hash);
+        s.cur_dirty = false;
+        s.cur_ms = now;
+      }
+      if (now - s.last_tx_ms >= kPingMs) send(s.peer, kPing);   // nothing else sent for a while
       if (now - s.last_rx_ms > kTimeoutMs) s.phase = Phase::kLost;
       break;
     default: break;
@@ -218,6 +236,22 @@ inline void push(uint8_t action, uint32_t hash) {
   if (next == s.out_head) return;
   s.out[s.out_tail] = {action, hash};
   s.out_tail = next;
+}
+
+// Where this side's cursor is while it chooses between two (sel -1: not
+// choosing); hash: the game's, so the other side shows it only on that game.
+inline void cursor(uint32_t hash, int sel) {
+  State& s = st();
+  if (sel == s.cur_sel && hash == s.cur_hash) return;
+  s.cur_sel = (int8_t)sel;
+  s.cur_hash = hash;
+  s.cur_dirty = sel >= 0;
+}
+
+// The other side's cursor for the game of this hash, or -1.
+inline int peer_cursor(uint32_t hash) {
+  State& s = st();
+  return s.peer_cur_sel >= 0 && s.peer_cur_hash == hash ? s.peer_cur_sel : -1;
 }
 
 // The other side's next choice, if one has come.

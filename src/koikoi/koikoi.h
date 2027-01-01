@@ -691,6 +691,7 @@ class KoikoiScene : public Scene {
           else tick_other(now);
           break;
       }
+      if (link_) koikoi_link::cursor(game_.hash(), anim_ ? -1 : my_cursor());
       if (dirty_) draw(s);
     }
 
@@ -705,7 +706,30 @@ class KoikoiScene : public Scene {
     uint32_t other_at_{0};          // its next step
     static constexpr uint32_t kCursorMs = 450, kPressMs = 400;
 
+    // My cursor while I choose between two (-1: not choosing), for the link.
+    int my_cursor() const {
+      if (!my_choice()) return -1;
+      if (game_.phase == Phase::kPlayPick || game_.phase == Phase::kDrawPick) return pick_sel_;
+      if (game_.phase == Phase::kDecide) return decide_sel_;
+      return -1;
+    }
+
+    // The other player's cursor while it chooses between two, or -1: acted
+    // out (the CPU's, or a choice come over the link), or the link's live one.
+    int peer_cur_{-1};
+    int other_cursor() const {
+      if (my_choice()) return -1;
+      if (other_choice_ >= 0) return other_sel_;
+      if (link_ && !anim_ && (game_.phase == Phase::kPlayPick || game_.phase == Phase::kDrawPick || game_.phase == Phase::kDecide))
+        return koikoi_link::peer_cursor(game_.hash());
+      return -1;
+    }
+
     void tick_other(uint32_t now) {
+      if (link_ && other_choice_ < 0) {   // its cursor moved: drawn again
+        int c = other_cursor();
+        if (c != peer_cur_) { peer_cur_ = c; dirty_ = true; }
+      }
       if (other_choice_ >= 0) {
         if ((int32_t)(now - other_at_) < 0) return;
         if (other_pressed_) {
@@ -749,6 +773,17 @@ class KoikoiScene : public Scene {
         for (int k = 0; k < mk; k++) if (m[k] == a) target = k;
       }
       if (target < 0) { act(a); return; }
+      if (link_) {   // its cursor was shown live: its choice, pressed
+        other_seq_n_ = 1;
+        other_seq_[0] = target;
+        other_step_ = 0;
+        other_sel_ = target;
+        other_pressed_ = true;
+        other_choice_ = a;
+        other_at_ = now + kPressMs;
+        dirty_ = true;
+        return;
+      }
       // the cursor starts on the first; it looks at the other before
       // settling on the first, or goes straight to the second
       other_seq_n_ = 0;
@@ -970,9 +1005,10 @@ class KoikoiScene : public Scene {
         if (choosing) {
           const Spot& ps = l.at[game_.pending];
           outline(g, ps.x, ps.y, ps.w, ps.h, colors::kSelect);
-          bool acting = !my_choice() && other_choice_ >= 0;
+          int osel = other_cursor();
+          bool acting = osel >= 0;
           if (my_choice() || acting) {
-            int sel = acting ? other_sel_ : pick_sel_;
+            int sel = acting ? osel : pick_sel_;
             uint8_t m[4];
             int mk = game_.matches(game_.pending, m);
             for (int k = 0; k < mk; k++) {
@@ -1130,7 +1166,7 @@ class KoikoiScene : public Scene {
       int w = 220, x = (kW - w) / 2, below = 0;
       draw_box(g, title, lines, n, nullptr, colors::kTitle, 10, &below);
       static const char* const kOpt[2] = {"あがる", "こいこい"};
-      int sel = mine ? decide_sel_ : other_choice_ >= 0 ? other_sel_ : -1;
+      int sel = mine ? decide_sel_ : other_cursor();
       for (int i = 0; i < 2; i++) {
         int cx = x + w / 4 + i * w / 2, cy = below + 12;
         bool on = i == sel;
