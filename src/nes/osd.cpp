@@ -61,7 +61,7 @@ static uint16_t myPalette565[256];
 static uint16_t* myPalette565_swapped;   // (as mono_buffer)
 static bitmap_t *game_bitmap = NULL;
 static bool video_ready = false;
-static uint16_t *frame_buffer = NULL;  
+static uint8_t *frame_buffer = NULL;   // the display's back buffer (indexes) the bitmap's rows point into
 static bool low_mem_video_mode = false;
  
 unsigned long frame_start_time = 0;
@@ -476,6 +476,11 @@ static bool osd_alloc_buffers() {
   return mono_buffer && myPalette565_swapped;
 }
 
+extern "C" const uint16_t* osd_palette_be(void) {
+  osd_alloc_buffers();
+  return myPalette565_swapped;
+}
+
 extern "C" void osd_setpalette(rgb_t *pal) {
   if (!pal || !osd_alloc_buffers()) return;
   for (int i = 0; i < 256; i++) {
@@ -500,16 +505,6 @@ extern "C" void osd_mix_frame(int samples) {
   if (samples > 2048) samples = 2048;
   emulator_audio_callback(mono_buffer, samples);
   nes_audio_push(mono_buffer, samples);
-}
-
-// The current picture (the emulator's last frame) into fb: the in-game menu
-// draws over it.
-extern "C" void osd_blit(bitmap_t* bmp);
-extern "C" void osd_draw_picture(uint16_t* fb) {
-  uint16_t* keep = frame_buffer;
-  frame_buffer = fb;
-  osd_blit(game_bitmap);
-  frame_buffer = keep;
 }
 
 extern "C" void osd_getinput(void) {
@@ -642,40 +637,19 @@ extern "C" bool vid_preload_rom(const char *path) {
 }
 #endif  // vid_preload_rom
 
-extern "C" void IRAM_ATTR osd_blit(bitmap_t *bmp) {
-  if (!video_ready || !bmp || !bmp->line || !bmp->line[0] || !frame_buffer) {
-    return;
-  }
-
-  // Copy the NES frame (CROP_X is 0: no crop). Pre-swapped (big-endian)
-  // RGB565 so nes_blit_frame() can DMA it with no swap step.
-  for (int y = 0; y < NES_SCREEN_HEIGHT; y++) {
-    uint8_t *src = bmp->line[y] + CROP_X;
-    uint16_t *dst = &frame_buffer[y * OUT_WIDTH];
-    for (int x = 0; x < OUT_WIDTH; x++) {
-      dst[x] = myPalette565_swapped[src[x]];
-    }
-  }
-}
-
 extern "C" void vid_flush() {
   static unsigned long last_display_update = 0;
-  static bool tried_frame_buffer_alloc = false;
 
   frame_start_time = micros();
-  (void)tried_frame_buffer_alloc;
 
-  // The render target is owned by NesScene (double-buffered).
-  frame_buffer = nes_framebuffer();
-
-  if (frame_buffer) {
-    osd_blit(game_bitmap);
-  }
-
+  // The frame is drawn (palette indexes, in the display's back buffer:
+  // vid_getbuffer): handed over as it is, the colors looked up as it is sent.
+  // (Every drawn frame: present() drops it if the last one is still being
+  // sent. A 60fps cap here dropped frames that came a little early.)
   unsigned long now = micros();
-  if (frame_buffer && now - last_display_update > 16666) {
+  if (frame_buffer) {
     unsigned long t1 = micros();
-    nes_blit_frame(frame_buffer);
+    nes_blit_frame();
     unsigned long push_t = micros() - t1;
     last_display_update = now;
 
@@ -726,7 +700,7 @@ extern "C" void vid_flush() {
 
 extern "C" int vid_init(int width, int height, viddriver_t *osd_driver) {
   if (!game_bitmap) game_bitmap = bmp_create(NES_SCREEN_WIDTH, NES_SCREEN_HEIGHT, 0); 
-  frame_buffer = NULL;
+  frame_buffer = NULL;   // rows pointed at the display's buffer on first use
   low_mem_video_mode = false;
   video_ready = (game_bitmap && game_bitmap->data);
   Serial.printf("vid_init heap snapshot: heap=%u spiram=%u\n", esp_get_free_heap_size(), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -774,9 +748,16 @@ extern "C" void vid_setpalette(rgb_t *pal) {
   osd_setpalette(pal);
 }
 
+// The bitmap the PPU draws into, its rows in the display's back buffer
+// (which changes when a frame is handed over): called for every scanline.
 extern "C" bitmap_t *vid_getbuffer() {
   if (!game_bitmap) game_bitmap = bmp_create(NES_SCREEN_WIDTH, NES_SCREEN_HEIGHT, 0);
   video_ready = (game_bitmap && game_bitmap->data);
+  uint8_t* fb = nes_framebuffer8();
+  if (game_bitmap && fb && fb != frame_buffer) {
+    frame_buffer = fb;
+    for (int y = 0; y < NES_SCREEN_HEIGHT; y++) game_bitmap->line[y] = fb + y * NES_FB_PITCH + NES_FB_OFFSET;
+  }
   return game_bitmap;
 }
 

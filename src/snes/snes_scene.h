@@ -24,6 +24,7 @@
 #include "../scene.h"
 #include "../screen_area.h"
 #include "../battery_badge.h"
+#include "../lcd_dma.h"
 #include "../menu_ui.h"
 #include "../tetris/tetris_sound.h"
 #include "../nes/hw_config.h"
@@ -93,13 +94,6 @@ extern "C" void* snes_alloc_slow(size_t n) {
 
 namespace yomogame {
 namespace snes {
-
-// spi_master pre-transfer callback (ISR) for the LCD: D/C from t->user,
-// 0 = command, 1 = data. (A plain static function: IRAM_ATTR on an inline
-// class member trips the linker's literal placement.)
-static void IRAM_ATTR snes_lcd_pre_cb(spi_transaction_t* t) {
-  gpio_set_level((gpio_num_t)TFT_DC, (int)(intptr_t)t->user);
-}
 
 // Pick a .sfc/.smc ROM from SD /snes/, then run the SNES core (snes9x,
 // src/snes9x): emulation (CPU, SPC700 and rendering) on a core-1 task paced
@@ -961,14 +955,9 @@ class SnesScene : public Scene {
     static void disp_trampoline(void* p) { static_cast<SnesScene*>(p)->disp_loop(); }
 
     // The LCD, while a game runs, is driven through ESP-IDF's spi_master
-    // alone, with DMA, so core 0 isn't tied up for the ~12ms a frame takes (80MHz)
-    // to send. Two things make that work on this board (src/lcdtest):
-    //  - the panel's CS is tied low, so it frames bytes by counting clocks
-    //    from reset; setting the bus up puts a stray edge on SCLK, so the
-    //    panel is reset and re-initialized (TFT_eSPI's init) afterwards;
-    //  - spi_master leaves SPI2's DMA_TX_ENA set, which stops TFT_eSPI's
-    //    register-level writes from going out, so it is cleared before that
-    //    init, and TFT_eSPI isn't used again (no volume overlay in games).
+    // alone, with DMA (lcd_dma.h), so core 0 isn't tied up for the ~12ms a
+    // frame takes to send at 80MHz. TFT_eSPI isn't used again (no volume
+    // overlay in games: the bar, battery and readout are sent from here).
     spi_device_handle_t lcd_{nullptr};
     uint16_t* lcd_buf_[2]{nullptr, nullptr};
     uint8_t* lcd_cmd_{nullptr};
@@ -984,30 +973,10 @@ class SnesScene : public Scene {
     }
 
     bool lcd_init() {
-      spi_bus_config_t bus = {};
-      bus.mosi_io_num = TFT_MOSI;
-      bus.miso_io_num = -1;
-      bus.sclk_io_num = TFT_SCLK;
-      bus.quadwp_io_num = -1;
-      bus.quadhd_io_num = -1;
-      bus.max_transfer_sz = kLcdRows * kW * 2;
-      if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
-      spi_device_interface_config_t dev = {};
-      dev.clock_speed_hz = 80000000;   // as TFT_eSPI (SPI_FREQUENCY): 80MHz, ~12ms a frame
-      dev.mode = 3;   // as TFT_eSPI for an ST7789 without CS
-      dev.spics_io_num = -1;
-      dev.queue_size = 2;
-      dev.flags = SPI_DEVICE_NO_DUMMY | SPI_DEVICE_HALFDUPLEX;
-      dev.pre_cb = snes_lcd_pre_cb;
-      if (spi_bus_add_device(SPI2_HOST, &dev, &lcd_) != ESP_OK) return false;
-      // re-sync the panel (see above)
-      volatile uint32_t* dma_conf = (volatile uint32_t*)(DR_REG_SPI2_BASE + 0x30);
-      *dma_conf &= ~((1u << 27) | (1u << 28));   // DMA_RX_ENA, DMA_TX_ENA
-      TFT_eSPI& s = *screen_;
-      s.init();
-      s.setRotation(1);
-      s.fillScreen(TFT_BLACK);
-      screen_area::use(s);
+      // the bus as the NES and GB use it too (lcd_dma.h): set up once, the
+      // panel initialized again then
+      if (!lcd_dma::begin(*screen_)) return false;
+      lcd_ = lcd_dma::device();
       return true;
     }
 

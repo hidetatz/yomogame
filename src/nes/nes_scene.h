@@ -95,9 +95,9 @@ class NesScene : public Scene {
 
     // --- bridge entry points (called from osd.cpp on the emulator task) ---
 
-    uint16_t* emu_fb() { return pusher_.back(); }
+    uint8_t* emu_fb() { return pusher_.back8(); }
     void frame_done() { pusher_.frame_done(); }   // the frame rate readout
-    void blit(const uint16_t*) { pusher_.present(); }
+    void blit() { pusher_.present(); }
 
     void audio_push(const int16_t* mono, int samples) {
       if (audio_ring_) {
@@ -324,7 +324,9 @@ class NesScene : public Scene {
       audio_ring_ = xStreamBufferCreate(8192, 1);   // ~185ms slack @22050
       ctx.audio.set_source(&NesScene::audio_fill, this);
 
-      pusher_.begin(*screen_, overlay_, NESW, NESH, OUTW, OUTH, OFFX, OFFY, &ctx.power);   // core-0 display task
+      // core-0 display task; the PPU's palette indexes, turned into colors there
+      pusher_.begin_indexed(*screen_, overlay_, NESW, NESH, NES_FB_PITCH, NES_FB_OFFSET, osd_palette_be(),
+                            OFFX, OFFY, &ctx.power);
       pusher_.set_link_mark(&link_mark);
       state_ = State::RUN;
 
@@ -579,11 +581,11 @@ class NesScene : public Scene {
 
 // --- C bridge implementations (single TU: pulled in via yomogame.h) ---
 
-extern "C" uint16_t* nes_framebuffer(void) {
+extern "C" uint8_t* nes_framebuffer8(void) {
   return yomogame::nes::g_active_nes ? yomogame::nes::g_active_nes->emu_fb() : nullptr;
 }
-extern "C" void nes_blit_frame(const uint16_t* fb) {
-  if (yomogame::nes::g_active_nes) yomogame::nes::g_active_nes->blit(fb);
+extern "C" void nes_blit_frame(void) {
+  if (yomogame::nes::g_active_nes) yomogame::nes::g_active_nes->blit();
 }
 extern "C" void nes_audio_push(const int16_t* mono, int samples) {
   if (yomogame::nes::g_active_nes) yomogame::nes::g_active_nes->audio_push(mono, samples);
