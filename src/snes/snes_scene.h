@@ -57,6 +57,7 @@ extern "C" uint32_t s9x_prof_render, s9x_prof_apu;   // src/snes9x/yomo_prof.h
 #endif
 
 // The core's log lines.
+static TaskHandle_t g_s7_task = nullptr;   // the SPC7110 stream decoder (core 0)
 extern "C" void snes_log(const char* line) { snes_write(line, strlen(line)); }
 
 // --- core allocation hooks (src/snes9x/yomo_core.c), single TU via yomogame.h ---
@@ -351,6 +352,13 @@ class SnesScene : public Scene {
       // cores in strip-sized chunks (src/snes9x/gfx.c). Below the display
       // task (which only refills its DMA buffers between waits: below the
       // helper, the LCD fell to ~20fps) and audio.
+      // SPC7110 carts: new compressed streams decoded ahead on core 0, in
+      // its spare time (below everything else there)
+      if (snescore_spc7110_worker([]() { if (g_s7_task) xTaskNotifyGive(g_s7_task); })) {
+        if (!g_s7_task)
+          xTaskCreatePinnedToCore([](void*) { for (;;) { ulTaskNotifyTake(pdTRUE, portMAX_DELAY); snescore_spc7110_work(); } },
+                                  "snes7110", 2048, nullptr, 1, &g_s7_task, 0);
+      }
       void* helper = snescore_async_enable();
       gfx_task_ = xTaskCreateStaticPinnedToCore([](void* h) { snescore_async_worker(h); }, "snesgfx", kStack[0], helper, 4,
                                                 task_mem_[0].stack, task_mem_[0].tcb, 0);

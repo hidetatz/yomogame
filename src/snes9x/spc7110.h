@@ -31,6 +31,10 @@ typedef struct
 void S9xInitSPC7110 (void);
 void S9xResetSPC7110 (void);
 void S9xFreeSPC7110 (void);
+/* yomogame: decoding new streams ahead on another core (spc7110.c):
+ * kick wakes the worker, which then calls S9xSPC7110Work. */
+void S9xSPC7110SetWorker (void (*kick)(void));
+void S9xSPC7110Work (void);
 void S9xSetSPC7110 (uint8_t Byte, uint16_t Address);
 uint8_t S9xGetSPC7110 (uint16_t address);
 uint8_t S9xGetSPC7110Byte (uint32_t address);

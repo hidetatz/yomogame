@@ -1422,16 +1422,91 @@ static S7_HOT(decode_read) uint8_t s7_decode_read (void)
 #define S7C_BYTES   16384
 typedef struct {
 	uint8_t *buf;
-	unsigned mode, offset, len, used;   /*used: last use, for eviction*/
+	unsigned mode, offset, used;   /*used: last use, for eviction*/
+	volatile unsigned len;         /*bytes kept (the worker adds to it)*/
 	uint8_t valid;
 } s7c_entry;
 static s7c_entry s7c[S7C_ENTRIES];
 static unsigned s7c_clock;
 static s7c_entry *s7c_cur;     /*the stream being read, if cached*/
 static unsigned s7c_pos;       /*bytes read from it*/
-static uint8_t s7c_live;       /*the decoder is at s7c_pos (not only the cache)*/
 
+/* Where the decoder (its globals and statics) is: the cache entry whose
+ * stream it is decoding and the bytes it has made of it, or NULL. */
+static s7c_entry *volatile s7d_entry;
+static volatile unsigned s7d_pos;
+
+/* yomogame: a new stream is decoded ahead on the other core. The platform
+ * (the SNES scene: a core-0 task at the lowest priority) registers a
+ * function that wakes it (S9xSPC7110SetWorker); the worker then runs
+ * S9xSPC7110Work, which fills the entry the emulation started with the
+ * stream's bytes while the emulation goes on, and the emulation reads them
+ * as they come. One of the two owns the decoder at a time: the worker from
+ * its start until it has stopped (s7w_busy clear), the emulation otherwise;
+ * a new stream (or a reset) stops the worker first. Should the worker fall
+ * behind (its core busy), the emulation stops it and decodes on itself.
+ * Without a worker (the host runner) the emulation decodes as it reads.
+ * What the game reads is the same either way. */
 static void spc7110_decomp_init_real(unsigned mode, unsigned offset);
+static void (*s7w_kick)(void);
+static s7c_entry *volatile s7w_entry;
+static volatile uint8_t s7w_busy, s7w_stop;
+
+#ifdef __XTENSA__
+#define S7_BARRIER() __asm__ __volatile__("memw" ::: "memory")
+#else
+#define S7_BARRIER() __sync_synchronize()
+#endif
+
+void S9xSPC7110SetWorker(void (*kick)(void)) { s7w_kick = kick; }
+
+/*The worker's job: the entry's stream, from where it is, to the cap.*/
+S7_HOT(work) void S9xSPC7110Work(void)
+{
+	s7c_entry *e = s7w_entry;
+	if(!e) { s7w_busy = 0; return; }
+	if(s7d_entry != e || s7d_pos != e->len)
+	{
+		/*the decoder is elsewhere: started over, run up to what is kept*/
+		unsigned i;
+		s7d_entry = NULL;
+		spc7110_decomp_init_real(e->mode, e->offset);
+		for(i = 0; i < e->len && !s7w_stop; i++) s7_decode_read();
+		if(s7w_stop) { S7_BARRIER(); s7w_busy = 0; return; }
+		s7d_entry = e;
+		s7d_pos = e->len;
+	}
+	while(!s7w_stop && e->len < S7C_BYTES)
+	{
+		e->buf[e->len] = s7_decode_read();
+		s7d_pos = e->len + 1;
+		S7_BARRIER();   /*the byte, before the length that shows it*/
+		e->len = s7d_pos;
+	}
+	S7_BARRIER();
+	s7w_busy = 0;
+}
+
+/*The worker stopped (the decoder is the emulation's).*/
+static void s7w_halt(void)
+{
+	if(!s7w_busy) return;
+	s7w_stop = 1;
+	while(s7w_busy) {}
+	S7_BARRIER();
+	s7w_stop = 0;
+}
+
+/*The worker on entry e (from where it is).*/
+static void s7w_start(s7c_entry *e)
+{
+	if(!s7w_kick || e->len >= S7C_BYTES) return;
+	s7w_entry = e;
+	s7w_busy = 1;
+	S7_BARRIER();
+	s7w_kick();
+}
+
 
 S7_HOT(read) uint8_t spc7110_decomp_read (void)
 {
@@ -1439,18 +1514,29 @@ S7_HOT(read) uint8_t spc7110_decomp_read (void)
 	s7c_entry *e = s7c_cur;
 	uint8_t data;
 	if(!e) return s7_decode_read();
-	if(s7c_pos < e->len) return e->buf[s7c_pos++];
-	if(!s7c_live)
+	if(s7c_pos < e->len) { S7_BARRIER(); return e->buf[s7c_pos++]; }
+	if(s7w_busy && s7w_entry == e)
+	{
+		/*the worker is making it: wait for it, or (it is stuck behind
+		  other work on its core) stop it and go on here*/
+		unsigned spins = 0;
+		while(s7c_pos >= e->len && s7w_busy && ++spins < 200000) {}
+		if(s7c_pos < e->len) { S7_BARRIER(); return e->buf[s7c_pos++]; }
+		s7w_halt();
+		if(s7c_pos < e->len) { S7_BARRIER(); return e->buf[s7c_pos++]; }
+	}
+	if(s7d_entry != e || s7d_pos != s7c_pos)
 	{
 		/*past the cached bytes: the decoder, up to here*/
 		unsigned i;
 		spc7110_decomp_init_real(e->mode, e->offset);
 		for(i = 0; i < s7c_pos; i++) s7_decode_read();
-		s7c_live = 1;
+		s7d_entry = e;
 	}
 	data = s7_decode_read();
 	if(s7c_pos < S7C_BYTES) e->buf[s7c_pos] = data, e->len = s7c_pos + 1;
 	s7c_pos++;
+	s7d_pos = s7c_pos;
 	return data;
 }
 
@@ -1469,6 +1555,7 @@ static s7c_entry *s7c_find(unsigned mode, unsigned offset, int *hit)
 	*hit = 0;
 	if(!old->buf) old->buf = (uint8_t *)port_alloc_psram(S7C_BYTES);
 	if(!old->buf) return NULL;
+	if(s7d_entry == old) s7d_entry = NULL;   /*its stream is another now*/
 	old->valid = 1;
 	old->mode = mode;
 	old->offset = offset;
@@ -1480,21 +1567,29 @@ static s7c_entry *s7c_find(unsigned mode, unsigned offset, int *hit)
 static void spc7110_decomp_init(unsigned mode, unsigned offset, unsigned index)
 {
 	int hit = 0;
+	s7w_halt();
 	decomp_mode = mode;
 	s7c_cur = mode <= 2 ? s7c_find(mode, offset, &hit) : NULL;
 	s7c_pos = 0;
-	s7c_live = 0;
 #if SPC7110_STATS
 	spc7110_stats.decomp_inits++;
 	spc7110_stats.mode_inits[mode & 3]++;
 	if (index > spc7110_stats.max_seek_index)
 		spc7110_stats.max_seek_index = index;
 #endif
-	if(!s7c_cur || !hit)
+	if(!s7c_cur)
 	{
-		/*a new stream: decoded as it is read*/
+		/*not cached (no memory): decoded as it is read*/
+		s7d_entry = NULL;
 		spc7110_decomp_init_real(mode, offset);
-		s7c_live = 1;
+	}
+	else if(!hit)
+	{
+		/*a new stream: decoded ahead by the worker, if there is one (else
+		  as it is read)*/
+		s7d_entry = NULL;
+		if(s7w_kick) s7w_start(s7c_cur);
+		else { spc7110_decomp_init_real(mode, offset); s7d_entry = s7c_cur; s7d_pos = 0; }
 	}
 	/*decompress up to requested output data index*/
 	while(index--)
@@ -1536,8 +1631,10 @@ void spc7110_decomp_reset (void)
 {
 	/*mode 3 is invalid; this is treated as a special case to always return 0x00*/
 	/*set to mode 3 so that reading decomp port before starting first decomp will return 0x00*/
+	s7w_halt();
 	decomp_mode = 3;
 	s7c_cur = NULL;
+	s7d_entry = NULL;
 
 	decomp_buffer_rdoffset = 0;
 	decomp_buffer_wroffset = 0;

@@ -27,6 +27,7 @@
 #include "apu.h"
 #include "soundux.h"
 #include "cpuexec.h"
+#include "spc7110.h"
 #include "port_alloc.h"
 
 #include "../snes/snescore.h"
@@ -434,3 +435,20 @@ uint8_t* snescore_sram(int* size) {
 }
 
 
+
+int snescore_spc7110_worker(void (*kick)(void)) {
+#if ENABLE_SPC7110
+  if (!Settings.SPC7110) return 0;
+  S9xSPC7110SetWorker(kick);
+  return 1;
+#else
+  (void)kick;
+  return 0;
+#endif
+}
+
+void snescore_spc7110_work(void) {
+#if ENABLE_SPC7110
+  S9xSPC7110Work();
+#endif
+}

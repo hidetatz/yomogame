@@ -66,6 +66,13 @@ uint8_t* snescore_sram(int* size);
 void* snescore_async_enable(void);
 void snescore_async_worker(void* handle);
 
+// SPC7110 carts: new compressed streams decoded ahead on another core.
+// snescore_spc7110_worker registers kick (which must wake a task that
+// calls snescore_spc7110_work) and returns 1, or 0 for other carts (no
+// task needed). Call after loading the ROM.
+int snescore_spc7110_worker(void (*kick)(void));
+void snescore_spc7110_work(void);
+
 #ifdef __cplusplus
 }
 #endif
