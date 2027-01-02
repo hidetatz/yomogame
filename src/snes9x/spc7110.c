@@ -208,6 +208,17 @@
 #include "spc7110.h"
 #include "port_alloc.h"
 
+/* yomogame: the decompressor's code runs from IRAM and its tables are in
+ * internal RAM (not flash through the small cache): it is bit-serial, and
+ * a new stream at a scene change (Momotetsu's months) took ~5ms a KB. */
+#ifdef __XTENSA__
+#define S7_HOT(name) __attribute__((section(".iram1.s7_" #name)))
+#define S7_DRAM(name) __attribute__((section(".dram1.s7_" #name)))
+#else
+#define S7_HOT(name)
+#define S7_DRAM(name)
+#endif
+
 /*read() will spool chunks half the size of SPC7110_DECOMP_BUFFER_SIZE*/
 static uint8_t decomp_buffer[SPC7110_DECOMP_BUFFER_SIZE];
 
@@ -905,7 +916,7 @@ static const unsigned morton32[4][256] =
 	},
 };
 
-static const uint8_t evolution_table[53][4] =
+static const uint8_t evolution_table[53][4] S7_DRAM(evo) =
 {
 	/*{ prob, nextlps, nextmps, toggle invert },*/
 
@@ -968,7 +979,7 @@ static const uint8_t evolution_table[53][4] =
 	{ 0x37, 51, 43, 0 },
 };
 
-const uint8_t mode2_context_table[32][2] = {
+const uint8_t mode2_context_table[32][2] S7_DRAM(m2ctx) = {
 /*{ next 0, next 1 },*/
 
   {  1,  2 },
@@ -1026,7 +1037,30 @@ const uint8_t mode2_context_table[32][2] = {
 #define NEXT_MPS(n) (evolution_table[context[n].index][2])
 #define TOGGLE_INVERT(n) (evolution_table[context[n].index][3])
 
-static uint8_t spc7110_decomp_dataread (void)
+/*Entry k of the real pixel order: the pixel order (a at its top) with
+  reference pixels c, b and a rotated to the top in turn, which leaves a,
+  b, c (the distinct ones, in that order) and then the other entries as the
+  pixel order has them. The rotations were done in full for every pixel;
+  the symbols only ever pick one entry.*/
+static inline unsigned s7_realorder(const uint8_t *order, unsigned len,
+		unsigned a, unsigned b, unsigned c, unsigned k)
+{
+	unsigned top[3], ntop = 0, i;
+	top[ntop++] = a;
+	if(b != a) top[ntop++] = b;
+	if(c != a && c != b) top[ntop++] = c;
+	if(k < ntop) return top[k];
+	k -= ntop;
+	for(i = 0; i < len; i++)
+	{
+		unsigned v = order[i];
+		if(v == a || v == b || v == c) continue;
+		if(k-- == 0) return v;
+	}
+	return 0;   /*not reached: the order holds every value once*/
+}
+
+static S7_HOT(dataread) uint8_t spc7110_decomp_dataread (void)
 {
 	unsigned size = s7_datarom_size();
 	while(decomp_offset >= size)
@@ -1034,17 +1068,17 @@ static uint8_t spc7110_decomp_dataread (void)
 	return memory_cartrom_read(0x100000 + decomp_offset++);
 }
 
-void spc7110_decomp_write(uint8_t data)
+S7_HOT(write) void spc7110_decomp_write(uint8_t data)
 {
 	decomp_buffer[decomp_buffer_wroffset++] = data;
 	decomp_buffer_wroffset &= SPC7110_DECOMP_BUFFER_SIZE - 1;
 	decomp_buffer_length++;
 }
 
-static void spc7110_decomp_mode2(uint8_t init)
+static S7_HOT(mode2) void spc7110_decomp_mode2(uint8_t init)
 {
 	unsigned i, pixel, data;
-	static unsigned pixelorder[16], realorder[16];
+	static uint8_t pixelorder[16];
 	static uint8_t bitplanebuffer[16], buffer_index;
 	static uint8_t in, val, span;
 	static int out0, out1, inverts, lps, in_count;
@@ -1084,26 +1118,10 @@ static void spc7110_decomp_mode2(uint8_t init)
 				pixelorder[n] = pixelorder[n - 1];
 			pixelorder[0] = a;
 
-			/*calculate the real pixel order*/
-			for(m = 0; m < 16; m++)
-				realorder[m] = pixelorder[m];
-
-			/*rotate reference pixel c value to top*/
-			for(m = 0; m < 16; m++)
-				if(realorder[m] == c)
-					break;
-			for(n = m; n >  0; n--) realorder[n] = realorder[n - 1];
-			realorder[0] = c;
-
-			/*rotate reference pixel b value to top*/
-			for(m = 0; m < 16; m++) if(realorder[m] == b) break;
-			for(n = m; n >  0; n--) realorder[n] = realorder[n - 1];
-			realorder[0] = b;
-
-			/*rotate reference pixel a value to top*/
-			for(m = 0; m < 16; m++) if(realorder[m] == a) break;
-			for(n = m; n >  0; n--) realorder[n] = realorder[n - 1];
-			realorder[0] = a;
+			/*the real pixel order is the pixel order with c, then b, then
+			  a rotated to the top: a, b, c (each once), then the rest as
+			  they are; only the one entry the symbols pick is worked out,
+			  below (s7_realorder)*/
 
 			/*get 4 symbols*/
 			for( bit = 0; bit < 4; bit++)
@@ -1151,7 +1169,7 @@ static void spc7110_decomp_mode2(uint8_t init)
 			}
 
 			/*get pixel*/
-			b = realorder[(lps ^ inverts) & 0x0f];
+			b = s7_realorder(pixelorder, 16, a, b, c, (lps ^ inverts) & 0x0f);
 			out1 = (out1 << 4) + ((out0 >> 28) & 0x0f);
 			out0 = (out0 << 4) + b;
 		}
@@ -1172,10 +1190,10 @@ static void spc7110_decomp_mode2(uint8_t init)
 	}
 }
 
-void spc7110_decomp_mode1(uint8_t init)
+S7_HOT(mode1) void spc7110_decomp_mode1(uint8_t init)
 {
 	unsigned i, bit, pixel, data;
-	static unsigned pixelorder[4], realorder[4];
+	static uint8_t pixelorder[4];
 	static uint8_t in, val, span;
 	static int out, inverts, lps, in_count;
 
@@ -1206,23 +1224,7 @@ void spc7110_decomp_mode1(uint8_t init)
 			for(n = m; n > 0; n--) pixelorder[n] = pixelorder[n - 1];
 			pixelorder[0] = a;
 
-			/*calculate the real pixel order*/
-			for(m = 0; m < 4; m++) realorder[m] = pixelorder[m];
-
-			/*rotate reference pixel c value to top*/
-			for(m = 0; m < 4; m++) if(realorder[m] == c) break;
-			for(n = m; n > 0; n--) realorder[n] = realorder[n - 1];
-			realorder[0] = c;
-
-			/*rotate reference pixel b value to top*/
-			for(m = 0; m < 4; m++) if(realorder[m] == b) break;
-			for(n = m; n > 0; n--) realorder[n] = realorder[n - 1];
-			realorder[0] = b;
-
-			/*rotate reference pixel a value to top*/
-			for(m = 0; m < 4; m++) if(realorder[m] == a) break;
-			for(n = m; n > 0; n--) realorder[n] = realorder[n - 1];
-			realorder[0] = a;
+			/*the real pixel order: as mode 2's (s7_realorder)*/
 
 			/*get 2 symbols*/
 			for( bit = 0; bit < 2; bit++)
@@ -1273,7 +1275,7 @@ void spc7110_decomp_mode1(uint8_t init)
 			}
 
 			/*get pixel*/
-			b = realorder[(lps ^ inverts) & 3];
+			b = s7_realorder(pixelorder, 4, a, b, c, (lps ^ inverts) & 3);
 			out = (out << 2) + b;
 		}
 
@@ -1284,7 +1286,7 @@ void spc7110_decomp_mode1(uint8_t init)
 	}
 }
 
-static void spc7110_decomp_mode0(uint8_t init)
+static S7_HOT(mode0) void spc7110_decomp_mode0(uint8_t init)
 {
 	unsigned bit;
 	static uint8_t val, in, span;
@@ -1359,9 +1361,8 @@ static void spc7110_decomp_mode0(uint8_t init)
 	}
 }
 
-uint8_t spc7110_decomp_read (void)
+static S7_HOT(decode_read) uint8_t s7_decode_read (void)
 {
-	S7STAT(fifo_reads);
 	uint8_t data;
 
 	if(decomp_buffer_length == 0)
@@ -1389,7 +1390,100 @@ uint8_t spc7110_decomp_read (void)
 	return data;
 }
 
+/* yomogame: a cache of decompressed streams. A stream's bytes follow from
+ * its mode and data ROM offset alone (the contexts start over at each
+ * init), and games decompress the same ones again and again: Momotetsu
+ * HAPPY's title decodes the same 4KB nearly every frame, and its poverty
+ * god's animation keeps decoding too, at ~0.2ms a KB on the device. So
+ * the bytes read from a stream are kept (up to S7C_BYTES, in PSRAM), and
+ * read again from there when the game starts that stream anew; read past
+ * what was kept, the decoder is started over and run up to that point,
+ * and keeps adding to the cache from there. What the game reads is the
+ * same either way. */
+#define S7C_ENTRIES 64
+#define S7C_BYTES   16384
+typedef struct {
+	uint8_t *buf;
+	unsigned mode, offset, len, used;   /*used: last use, for eviction*/
+	uint8_t valid;
+} s7c_entry;
+static s7c_entry s7c[S7C_ENTRIES];
+static unsigned s7c_clock;
+static s7c_entry *s7c_cur;     /*the stream being read, if cached*/
+static unsigned s7c_pos;       /*bytes read from it*/
+static uint8_t s7c_live;       /*the decoder is at s7c_pos (not only the cache)*/
+
+static void spc7110_decomp_init_real(unsigned mode, unsigned offset);
+
+S7_HOT(read) uint8_t spc7110_decomp_read (void)
+{
+	S7STAT(fifo_reads);
+	s7c_entry *e = s7c_cur;
+	uint8_t data;
+	if(!e) return s7_decode_read();
+	if(s7c_pos < e->len) return e->buf[s7c_pos++];
+	if(!s7c_live)
+	{
+		/*past the cached bytes: the decoder, up to here*/
+		unsigned i;
+		spc7110_decomp_init_real(e->mode, e->offset);
+		for(i = 0; i < s7c_pos; i++) s7_decode_read();
+		s7c_live = 1;
+	}
+	data = s7_decode_read();
+	if(s7c_pos < S7C_BYTES) e->buf[s7c_pos] = data, e->len = s7c_pos + 1;
+	s7c_pos++;
+	return data;
+}
+
+/*The cache entry for a stream (found, or taken over: the least recently
+  used), or NULL (no memory).*/
+static s7c_entry *s7c_find(unsigned mode, unsigned offset, int *hit)
+{
+	unsigned i;
+	s7c_entry *old = &s7c[0];
+	for(i = 0; i < S7C_ENTRIES; i++)
+	{
+		s7c_entry *e = &s7c[i];
+		if(e->valid && e->mode == mode && e->offset == offset) { *hit = 1; e->used = ++s7c_clock; return e; }
+		if(!e->valid || (old->valid && e->used < old->used)) old = e;
+	}
+	*hit = 0;
+	if(!old->buf) old->buf = (uint8_t *)port_alloc_psram(S7C_BYTES);
+	if(!old->buf) return NULL;
+	old->valid = 1;
+	old->mode = mode;
+	old->offset = offset;
+	old->len = 0;
+	old->used = ++s7c_clock;
+	return old;
+}
+
 static void spc7110_decomp_init(unsigned mode, unsigned offset, unsigned index)
+{
+	int hit = 0;
+	decomp_mode = mode;
+	s7c_cur = mode <= 2 ? s7c_find(mode, offset, &hit) : NULL;
+	s7c_pos = 0;
+	s7c_live = 0;
+#if SPC7110_STATS
+	spc7110_stats.decomp_inits++;
+	spc7110_stats.mode_inits[mode & 3]++;
+	if (index > spc7110_stats.max_seek_index)
+		spc7110_stats.max_seek_index = index;
+#endif
+	if(!s7c_cur || !hit)
+	{
+		/*a new stream: decoded as it is read*/
+		spc7110_decomp_init_real(mode, offset);
+		s7c_live = 1;
+	}
+	/*decompress up to requested output data index*/
+	while(index--)
+		spc7110_decomp_read();
+}
+
+static void spc7110_decomp_init_real(unsigned mode, unsigned offset)
 {
 	unsigned i;
 	decomp_mode = mode;
@@ -1418,16 +1512,6 @@ static void spc7110_decomp_init(unsigned mode, unsigned offset, unsigned index)
 			spc7110_decomp_mode2(TRUE);
 			break;
 	}
-
-#if SPC7110_STATS
-	spc7110_stats.decomp_inits++;
-	spc7110_stats.mode_inits[mode & 3]++;
-	if (index > spc7110_stats.max_seek_index)
-		spc7110_stats.max_seek_index = index;
-#endif
-	/*decompress up to requested output data index*/
-	while(index--)
-		spc7110_decomp_read();
 }
 
 void spc7110_decomp_reset (void)
@@ -1435,6 +1519,7 @@ void spc7110_decomp_reset (void)
 	/*mode 3 is invalid; this is treated as a special case to always return 0x00*/
 	/*set to mode 3 so that reading decomp port before starting first decomp will return 0x00*/
 	decomp_mode = 3;
+	s7c_cur = NULL;
 
 	decomp_buffer_rdoffset = 0;
 	decomp_buffer_wroffset = 0;
@@ -2264,6 +2349,8 @@ void SPC7110HiROMMap(void)
 
 void S9xInitSPC7110 (void)
 {
+	unsigned i;
+	for(i = 0; i < S7C_ENTRIES; i++) s7c[i].valid = 0;   /*another cartridge: its streams are other*/
 	spc7110_decomp_start();
 	s7_power();
 	memset(s7rtc, 0, sizeof(s7rtc));

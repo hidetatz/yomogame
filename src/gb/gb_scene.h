@@ -599,6 +599,7 @@ class GbScene : public Scene {
         perf_emu_us_ += emu_us;
         // A skipped frame left the back buffer untouched: don't flip to the
         // older front buffer (that would show a stale frame / judder).
+        pusher_.frame_done();
         if (drawn) pusher_.present(); else { perf_skipped_++; perf_skip_us_ += emu_us; }
         log_perf();
 

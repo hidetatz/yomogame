@@ -96,6 +96,7 @@ class NesScene : public Scene {
     // --- bridge entry points (called from osd.cpp on the emulator task) ---
 
     uint16_t* emu_fb() { return pusher_.back(); }
+    void frame_done() { pusher_.frame_done(); }   // the frame rate readout
     void blit(const uint16_t*) { pusher_.present(); }
 
     void audio_push(const int16_t* mono, int samples) {
@@ -598,6 +599,9 @@ extern "C" void nes_link_frame_end(void) {
 }
 extern "C" int nes_link_in_session(void) {
   return yomogame::nes::g_active_nes && yomogame::nes::g_active_nes->in_session();
+}
+extern "C" void nes_frame_done(void) {
+  if (yomogame::nes::g_active_nes) yomogame::nes::g_active_nes->frame_done();
 }
 extern "C" void nes_post_frame(void) {
   if (yomogame::nes::g_active_nes) yomogame::nes::g_active_nes->post_frame();

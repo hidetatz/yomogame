@@ -261,7 +261,18 @@ void nes_nmi(void)
    nes6502_nmi();
 }
 
+/* yomogame: each emulated frame counted for the frame rate readout
+ * (nes_scene.h, frame_pusher.h) */
+extern void nes_frame_done(void);
+
+static void nes_renderframe_(bool draw_flag);
 static void nes_renderframe(bool draw_flag)
+{
+   nes_renderframe_(draw_flag);
+   nes_frame_done();
+}
+
+static void nes_renderframe_(bool draw_flag)
 {
    int elapsed_cycles;
    mapintf_t *mapintf = nes.mmc->intf;

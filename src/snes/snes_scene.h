@@ -961,7 +961,7 @@ class SnesScene : public Scene {
     static void disp_trampoline(void* p) { static_cast<SnesScene*>(p)->disp_loop(); }
 
     // The LCD, while a game runs, is driven through ESP-IDF's spi_master
-    // alone, with DMA, so core 0 isn't tied up for the ~25ms a frame takes
+    // alone, with DMA, so core 0 isn't tied up for the ~12ms a frame takes (80MHz)
     // to send. Two things make that work on this board (src/lcdtest):
     //  - the panel's CS is tied low, so it frames bytes by counting clocks
     //    from reset; setting the bus up puts a stray edge on SCLK, so the
@@ -993,7 +993,7 @@ class SnesScene : public Scene {
       bus.max_transfer_sz = kLcdRows * kW * 2;
       if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
       spi_device_interface_config_t dev = {};
-      dev.clock_speed_hz = 40000000;
+      dev.clock_speed_hz = 80000000;   // as TFT_eSPI (SPI_FREQUENCY): 80MHz, ~12ms a frame
       dev.mode = 3;   // as TFT_eSPI for an ST7789 without CS
       dev.spics_io_num = -1;
       dev.queue_size = 2;
@@ -1051,15 +1051,11 @@ class SnesScene : public Scene {
         draw_volume();
         draw_battery();
         uint32_t now = micros();
-#ifdef SNES_SHOW_FPS
         if (now - fps_t >= 1000000) {
           float sec = (now - fps_t) / 1e6f;
           draw_fps((int)((run_index_ - fps_run) / sec + 0.5f), (int)((shown_total_ - fps_shown) / sec + 0.5f));
           fps_t = now, fps_run = run_index_, fps_shown = shown_total_;
         }
-#else
-        (void)now, (void)fps_t, (void)fps_run, (void)fps_shown;
-#endif
         if (!got) continue;
         uint32_t t0 = micros();
 #ifndef SNES_NO_DISPLAY
@@ -1080,14 +1076,13 @@ class SnesScene : public Scene {
     }
 
     // Frame rate readout in the left border (outside the 256-wide picture,
-    // so it costs the emulation nothing), with SNES_SHOW_FPS only
-    // (env:v2-snes-fps): the case covers most of that border, and the
-    // narrower one left overlaps it. Emulated fps in white above,
-    // shown fps in grey below, 3x5 digits drawn 3x. Sent once a second, only
-    // when a number changed (~1.5KB).
-    static constexpr int kFpsScale = 3, kFpsX = 5, kFpsY = 4;
-    static constexpr int kFpsW = 2 * 3 * kFpsScale + kFpsScale;   // two digits and a gap: 21
-    static constexpr int kFpsLineH = 5 * kFpsScale + 5;           // 20
+    // so it costs the emulation nothing), as NES's and GB's: emulated fps
+    // in white above, shown fps in green below, 3x5 digits drawn 2x (the
+    // middle column 1px: 5px wide), in the 11px left of the picture, 2px
+    // clear of it. Sent once a second, only when a number changed (~0.5KB).
+    static constexpr int kFpsScale = 2, kFpsX = 0, kFpsY = 4;
+    static constexpr int kFpsW = 11;                              // two 5px digits and a gap
+    static constexpr int kFpsLineH = 5 * kFpsScale + 4;           // 14
     static constexpr int kFpsH = kFpsLineH + 5 * kFpsScale;       // 35
 
     void draw_fps(int emu, int shown) {
@@ -1103,7 +1098,7 @@ class SnesScene : public Scene {
       uint16_t* buf = lcd_buf_[0];   // free between frames (this task's)
       memset(buf, 0, kFpsW * kFpsH * 2);
       const int vals[2] = {emu, shown};
-      const uint16_t colors[2] = {0xFFFF, 0x8410};   // white, grey (RGB565)
+      const uint16_t colors[2] = {0xFFFF, 0x07E0};   // white, green (RGB565)
       for (int line = 0; line < 2; line++) {
         uint16_t c = (uint16_t)((colors[line] << 8) | (colors[line] >> 8));   // panel byte order
         int digits[2] = {vals[line] / 10, vals[line] % 10};
@@ -1114,8 +1109,8 @@ class SnesScene : public Scene {
               if (!(font[digits[d]][r] & (4 >> col))) continue;
               for (int dy = 0; dy < kFpsScale; dy++) {
                 int y = line * kFpsLineH + r * kFpsScale + dy;
-                int x = d * (3 * kFpsScale + kFpsScale) + col * kFpsScale;
-                for (int dx = 0; dx < kFpsScale; dx++) buf[y * kFpsW + x + dx] = c;
+                int x = d * 6 + (col ? col + 1 : 0);
+                for (int dx = 0; dx < (col == 1 ? 1 : 2); dx++) buf[y * kFpsW + x + dx] = c;
               }
             }
           }
