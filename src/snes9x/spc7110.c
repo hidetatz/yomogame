@@ -1079,23 +1079,28 @@ static S7_HOT(mode2) void spc7110_decomp_mode2(uint8_t init)
 {
 	unsigned i, pixel, data;
 	static uint8_t pixelorder[16];
-	static uint8_t bitplanebuffer[16], buffer_index;
-	static uint8_t in, val, span;
-	static int out0, out1, inverts, lps, in_count;
+	static uint8_t bitplanebuffer[16], s_buffer_index;
+	static uint8_t s_in, s_val, s_span;
+	static int s_out0, s_out1, s_inverts, s_lps, s_in_count;
 
 	if(init == TRUE)
 	{
 		for( i = 0; i < 16; i++)
 			pixelorder[i] = i;
 
-		buffer_index = 0;
-		out0 = out1 = inverts = lps = 0;
-		span = 0xff;
-		val = spc7110_decomp_dataread();
-		in = spc7110_decomp_dataread();
-		in_count = 8;
+		s_buffer_index = 0;
+		s_out0 = s_out1 = s_inverts = s_lps = 0;
+		s_span = 0xff;
+		s_val = spc7110_decomp_dataread();
+		s_in = spc7110_decomp_dataread();
+		s_in_count = 8;
 		return;
 	}
+
+	/*yomogame: the state in locals while decoding (kept in registers: the
+	  statics were reloaded after every byte written, which may alias them)*/
+	uint8_t buffer_index = s_buffer_index, in = s_in, val = s_val, span = s_span;
+	int out0 = s_out0, out1 = s_out1, inverts = s_inverts, lps = s_lps, in_count = s_in_count;
 
 	while(decomp_buffer_length < (SPC7110_DECOMP_BUFFER_SIZE >> 1))
 	{
@@ -1126,8 +1131,11 @@ static S7_HOT(mode2) void spc7110_decomp_mode2(uint8_t init)
 			/*get 4 symbols*/
 			for( bit = 0; bit < 4; bit++)
 			{
-				/*get prob*/
-				prob = PROBABILITY(con);
+				/*get prob (the context's state read once: every byte
+				  stored may alias it, so the macros reloaded it)*/
+				const uint8_t *evo = evolution_table[context[con].index];
+				invertbit = context[con].invert;
+				prob = evo[0];
 
 				/*get symbol*/
 				if(val <= span - prob) { /*mps*/
@@ -1156,13 +1164,13 @@ static S7_HOT(mode2) void spc7110_decomp_mode2(uint8_t init)
 
 				/*update processing info*/
 				lps = (lps << 1) + flag_lps;
-				invertbit = context[con].invert;
 				inverts = (inverts << 1) + invertbit;
 
 				/*update context state*/
-				if(flag_lps & TOGGLE_INVERT(con)) context[con].invert ^= 1;
-				if(flag_lps) context[con].index = NEXT_LPS(con);
-				else if(shift) context[con].index = NEXT_MPS(con);
+				if(flag_lps) {
+					if(evo[3]) context[con].invert = invertbit ^ 1;
+					context[con].index = evo[1];
+				} else if(shift) context[con].index = evo[2];
 
 				/*get next context*/
 				con = mode2_context_table[con][flag_lps ^ invertbit] + (con == 1 ? refcon : 0);
@@ -1188,25 +1196,32 @@ static S7_HOT(mode2) void spc7110_decomp_mode2(uint8_t init)
 			buffer_index = 0;
 		}
 	}
+
+	s_buffer_index = buffer_index; s_in = in; s_val = val; s_span = span;
+	s_out0 = out0; s_out1 = out1; s_inverts = inverts; s_lps = lps; s_in_count = in_count;
 }
 
 S7_HOT(mode1) void spc7110_decomp_mode1(uint8_t init)
 {
 	unsigned i, bit, pixel, data;
 	static uint8_t pixelorder[4];
-	static uint8_t in, val, span;
-	static int out, inverts, lps, in_count;
+	static uint8_t s_in, s_val, s_span;
+	static int s_out, s_inverts, s_lps, s_in_count;
 
 	if(init == TRUE)
 	{
 		for( i = 0; i < 4; i++) pixelorder[i] = i;
-		out = inverts = lps = 0;
-		span = 0xff;
-		val = spc7110_decomp_dataread();
-		in = spc7110_decomp_dataread();
-		in_count = 8;
+		s_out = s_inverts = s_lps = 0;
+		s_span = 0xff;
+		s_val = spc7110_decomp_dataread();
+		s_in = spc7110_decomp_dataread();
+		s_in_count = 8;
 		return;
 	}
+
+	/*the state in locals while decoding (as mode 2's)*/
+	uint8_t in = s_in, val = s_val, span = s_span;
+	int out = s_out, inverts = s_inverts, lps = s_lps, in_count = s_in_count;
 
 	while(decomp_buffer_length < (SPC7110_DECOMP_BUFFER_SIZE >> 1))
 	{
@@ -1229,8 +1244,10 @@ S7_HOT(mode1) void spc7110_decomp_mode1(uint8_t init)
 			/*get 2 symbols*/
 			for( bit = 0; bit < 2; bit++)
 			{
-				/*get prob*/
-				prob = PROBABILITY(con);
+				/*get prob (the context's state read once, as mode 2's)*/
+				const uint8_t *evo = evolution_table[context[con].index];
+				unsigned invertbit = context[con].invert;
+				prob = evo[0];
 
 				/*get symbol*/
 				if(val <= span - prob) { /*mps*/
@@ -1260,15 +1277,13 @@ S7_HOT(mode1) void spc7110_decomp_mode1(uint8_t init)
 
 				/*update processing info*/
 				lps = (lps << 1) + flag_lps;
-				inverts = (inverts << 1) + context[con].invert;
+				inverts = (inverts << 1) + invertbit;
 
 				/*update context state*/
-				if(flag_lps & TOGGLE_INVERT(con))
-					context[con].invert ^= 1;
-				if(flag_lps)
-					context[con].index = NEXT_LPS(con);
-				else if(shift)
-					context[con].index = NEXT_MPS(con);
+				if(flag_lps) {
+					if(evo[3]) context[con].invert = invertbit ^ 1;
+					context[con].index = evo[1];
+				} else if(shift) context[con].index = evo[2];
 
 				/*get next context*/
 				con = 5 + (con << 1) + ((lps ^ inverts) & 1);
@@ -1284,6 +1299,9 @@ S7_HOT(mode1) void spc7110_decomp_mode1(uint8_t init)
 		spc7110_decomp_write(data >> 8);
 		spc7110_decomp_write(data);
 	}
+
+	s_in = in; s_val = val; s_span = span;
+	s_out = out; s_inverts = inverts; s_lps = lps; s_in_count = in_count;
 }
 
 static S7_HOT(mode0) void spc7110_decomp_mode0(uint8_t init)
